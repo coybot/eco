@@ -1,4 +1,4 @@
-From 5effb2173dfe613cd2c6c626272029022fda8020 Mon Sep 17 00:00:00 2001
+From 08275cf3043713fc8e68f777d28838cf51a4d645 Mon Sep 17 00:00:00 2001
 From: ys1382 <ys1382@gmail.com>
 Date: Fri, 4 Dec 2026 16:15:50 -0800
 Subject: [PATCH 1/4] AC_NeuralFly: Neural-Fly-style wind adaptation library
@@ -24,7 +24,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/libraries/AC_NeuralFly/AC_NeuralFly.cpp b/libraries/AC_NeuralFly/AC_NeuralFly.cpp
 new file mode 100644
-index 0000000000..31256cd5f6
+index 0000000000..3f8fcc3f84
 --- /dev/null
 +++ b/libraries/AC_NeuralFly/AC_NeuralFly.cpp
 @@ -0,0 +1,291 @@
@@ -76,7 +76,7 @@ index 0000000000..31256cd5f6
 +    // @Description: Continuous-time process noise on each adapted coefficient. Higher adapts faster.
 +    // @Range: 0 100
 +    // @User: Advanced
-+    AP_GROUPINFO("Q", 4, AC_NeuralFly, _q, 0.05f),
++    AP_GROUPINFO("Q", 4, AC_NeuralFly, _q, 5.0f),
 +
 +    // @Param: R
 +    // @DisplayName: Neural-Fly measurement noise

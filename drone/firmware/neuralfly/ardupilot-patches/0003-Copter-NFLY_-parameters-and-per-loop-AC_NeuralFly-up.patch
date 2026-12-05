@@ -1,4 +1,4 @@
-From 81c193d4e1df7ae3d17994217ddd5f810bbc0243 Mon Sep 17 00:00:00 2001
+From 84cd45791342555b20d61a8c173dbcde087f516b Mon Sep 17 00:00:00 2001
 From: ys1382 <ys1382@gmail.com>
 Date: Fri, 4 Dec 2026 16:15:50 -0800
 Subject: [PATCH 3/4] Copter: NFLY_ parameters and per-loop AC_NeuralFly update

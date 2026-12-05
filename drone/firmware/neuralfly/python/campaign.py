@@ -24,11 +24,16 @@ TRAIN_WINDS = [0.0, 2.0, 4.0, 6.0, 8.0, 10.0]
 EVAL_WINDS = [0.0, 4.0, 8.0, 12.0]
 EVAL_TURB = 1.0
 EVAL_SEEDS = [0, 1, 2]
-ARMS = {  # name -> (NFLY_ENABLE, NFLY_MODE)
-    "stock": (0, 0),
-    "nf": (1, MODE_NF),
-    "nfconst": (1, MODE_CONSTANT),
+ARMS = {  # name -> (NFLY_ENABLE, NFLY_MODE, q override)
+    "stock": (0, 0, None),
+    "nf": (1, MODE_NF, None),
+    "nfconst": (1, MODE_CONSTANT, None),
+    # Secondary (not pass-bar) arms: both modes at a slow adaptation gain, where the
+    # learned basis has to carry more of the prediction. Run with --arms nfslow nfconstslow.
+    "nfslow": (1, MODE_NF, 0.05),
+    "nfconstslow": (1, MODE_CONSTANT, 0.05),
 }
+PRIMARY_ARMS = ["stock", "nf", "nfconst"]
 
 
 def gain_params(mode, q=None, r=None):
@@ -94,15 +99,15 @@ def evaluate(c):
     for seed in EVAL_SEEDS:
         wdir, heading = eval_seed_conditions(seed)
         for w in EVAL_WINDS:
-            for arm, (en, mode) in ARMS.items():
-                if c.arms and arm not in c.arms:
+            for arm, (en, mode, q) in ARMS.items():
+                if arm not in (c.arms or PRIMARY_ARMS):
                     continue
                 out = os.path.join(c.runs, "eval", "w%02d_s%d_%s" % (w, seed, arm))
                 extra = ["--traj", "fig8", "--wind", str(w), "--wind-dir", "%.1f" % wdir, "--turb", str(EVAL_TURB),
                          "--path-heading", "%.0f" % heading, "--seed", str(seed),
                          "--nfly-enable", str(en), "--nfly-mode", str(mode)]
                 if en:
-                    for p in gain_params(mode):
+                    for p in gain_params(mode, q=q):
                         extra += ["--param", p]
                 fly(c, out, extra)
 
@@ -123,7 +128,7 @@ def report(c):
         st = rows[w].get("stock")
         st_h = np.mean([r[1] for r in st]) if st else float("nan")
         st_3 = np.mean([r[2] for r in st]) if st else float("nan")
-        for arm in ("stock", "nf", "nfconst"):
+        for arm in ARMS:
             if arm not in rows[w]:
                 continue
             r = sorted(rows[w][arm])
