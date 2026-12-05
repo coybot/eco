@@ -453,6 +453,20 @@ class TargetTracker:
         self.state = "tracking"
 
 
+def _enu_yaw(backend, yaw: float) -> float:
+    """Pose yaw as radians CCW from east, which every angle in this module assumes.
+
+    Same rule as backends.enu_yaw (kept here so this module stays dependency-free):
+    a backend declares YAW_CONVENTION = "enu" (Godot sims) or is taken as a compass
+    heading, 0 = north, clockwise (the flight controller, HardwareBackend). Without
+    this, a quadcopter following on hardware computed its bearing error against the
+    wrong zero and the wrong sense of rotation.
+    """
+    if getattr(backend, "YAW_CONVENTION", "compass") == "enu":
+        return yaw
+    return math.pi / 2 - yaw
+
+
 def observations_from_detections(detections) -> list:
     """backend Detection objects -> TargetObservations (world-grounded ones only)."""
     out = []
@@ -538,6 +552,7 @@ class FollowExecutor:
         if pose is None:
             return "no_pose"
         x, y, z, yaw = pose
+        yaw = _enu_yaw(self.backend, yaw)
 
         if self.observation_source is not None:
             observations = self.observation_source.observe(self)
