@@ -31,9 +31,10 @@ WHAT IS SENT
     60 deg of straight down, of the image's "up" (-y): for a down camera with
     the top of the image toward the nose, x is the nose at start - world 'FRD'.
     Origin: the camera where it was levelled. Levelling waits for the IMU to
-    be still (on the ground) and is then frozen;
-  * velocity in that world (finite difference over two frames), the pose
-    covariance's diagonal from cuVSLAM, quality = tracked features (cap 100);
+    be still (on the ground) or, if it never is, for cuVSLAM's own gravity
+    estimate, and is then frozen;
+  * velocity in that world (finite difference over two frames), quality =
+    tracked features (cap 100); no covariance by default (see CuvslamVio);
   * t_valid = time.monotonic() of the frame's exposure (host clock);
   * LOST while there is no pose (not yet levelled, tracking failed). If the
     pose comes back somewhere the last one could not have got to, the world
@@ -231,7 +232,8 @@ class CuvslamVio:
 
     def __init__(self, rig: StereoRig, inertial: bool = True, async_sba: bool = True,
                  rectified: bool = False, level_window_s: float = 0.5,
-                 continuity_m: float = 0.5, continuity_deg: float = 10.0, warm_up: bool = True):
+                 continuity_m: float = 0.5, continuity_deg: float = 10.0, warm_up: bool = True,
+                 send_covariance: bool = False):
         import cuvslam
         self.cuvslam = cuvslam
         self.rig = rig
@@ -246,6 +248,13 @@ class CuvslamVio:
         self.R_left_imu = np.asarray(rig.T_left_imu, float)[:3, :3]
         self.leveller = Leveller(level_window_s)
         self.continuity_m, self.continuity_deg = continuity_m, continuity_deg
+        # cuVSLAM's pose covariance is the uncertainty of the pose relative to the
+        # start, and before its IMU initialises it grows without bound on a vehicle
+        # sitting still (past 1 m std in ~30 s in SITL), which would trip the
+        # bridge's max_pos_std_m gate before takeoff. Off by default: the FC then
+        # uses VISO_POS_M_NSE. pose_var is still computed for diagnostics.
+        self.send_covariance = send_covariance
+        self.last_pose_var = None
         self.R_L_w = None             # levelled <- tracker world
         self.levelled_by = None
         self.p0_w = None              # levelled origin, in tracker world
@@ -338,7 +347,8 @@ class CuvslamVio:
         R_L_cam = self.R_L_w @ T_w_rig[:3, :3]
         out.position, out.R_world_cam = p_L, R_L_cam
         out.velocity = self._velocity(f.t_ns, p_L)
-        out.pose_var = self._pose_var(wfr)
+        self.last_pose_var = self._pose_var(wfr)
+        out.pose_var = self.last_pose_var if self.send_covariance else None
         out.quality = self._quality()
         if self._pending_reset:
             self.reset_counter += 1

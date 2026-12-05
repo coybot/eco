@@ -125,3 +125,4 @@ drone/sim/gate_out/frames/
 drone/sim/gate_out_*/frames/
 # Recorded demo takes: thousands of JPEGs per take, regenerable from a seed.
 drone/sim/takes/
+.venv-vio/
