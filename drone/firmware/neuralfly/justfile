@@ -25,7 +25,7 @@ test:
 # Parity on recorded flights (needs runs/*/nfly.npz)
 parity *args:
     cd rust && {{cargo_env}} cargo build -q --release
-    {{py}} python/parity.py --json runs/parity.json runs/eval/*_nf/nfly.npz {{args}}
+    {{py}} python/parity.py --json runs/parity.json runs/eval/*_nf/nfly.npz runs/eval/*_nfconst/nfly.npz {{args}}
 
 # Clone/patch/build ArduPilot 4.7.1 with the Rust library: sitl | CubeOrange | all
 build-ardupilot target="sitl":

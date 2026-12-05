@@ -197,3 +197,20 @@ fn matches_python_reference_golden() {
     }
     assert!(worst <= 1e-5, "worst relative error {worst}");
 }
+
+/// Host timing of one NF step (basis + update). `cargo test --release -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_step() {
+    let mut s = new_state(&cfg(MODE_NF));
+    let mut out = [0.0f32; 3];
+    let n = 200_000;
+    let t0 = std::time::Instant::now();
+    for i in 0..n {
+        let mut x = x0();
+        x[0] = (i % 100) as f32 * 0.01;
+        s.step(core::hint::black_box(&x), Some(&[0.1, 0.2, 0.3]), 0.02, &mut out);
+    }
+    let ns = t0.elapsed().as_nanos() as f64 / n as f64;
+    println!("nf_step: {ns:.0} ns per step on the host");
+}

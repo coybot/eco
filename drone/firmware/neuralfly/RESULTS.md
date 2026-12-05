@@ -52,6 +52,147 @@ Gains come from `python/nf_params.py`. They are chosen on a *training* wind befo
 - A condition's value is the mean over its 3 seeds.
 - The pass bar uses the mean horizontal error. The 3D error is reported beside it.
 
-## Results
+## Results (2026-12-04, all runs on the development Mac, SITL speedup 10)
 
-(filled in after the runs)
+### Pass bars
+
+| Bar | Measured | Result |
+|---|---|---|
+| NF ≤ 0.8 × stock at 8 m/s | 0.130 / 0.495 m = **0.26** | **PASS** |
+| NF ≤ 0.8 × stock at 12 m/s (outside the training winds) | 0.256 / 0.736 m = **0.35** | **PASS** |
+| NF ≤ 1.05 × stock at 0 m/s | 0.084 / 0.299 m = **0.28** | **PASS** |
+| `cargo test` | 10/10 pass | **PASS** |
+| Rust vs Python reference, ≤ 1e-5 relative | worst 1.8e-7 over 24 recorded evaluation flights × 2 modes, plus a synthetic sequence | **PASS** |
+| Build for `thumbv7em-none-eabihf` | target not installed | **NOT RUN** (needs the user's OK) |
+
+### Tracking error, figure-8, mean over 3 seeds (± std)
+
+Mean horizontal error is in m. The ratio is to stock at the same wind. The 3D error is within 0.003 m of the
+horizontal error in every cell: the vertical error is about 1 cm.
+
+| Wind (m/s) | Stock | NF | NF-Constant | NF / stock | NF-Const / stock |
+|---|---|---|---|---|---|
+| 0 | 0.299 ± 0.005 | **0.084 ± 0.003** | 0.086 ± 0.002 | 0.28 | 0.29 |
+| 4 | 0.378 ± 0.009 | **0.106 ± 0.003** | 0.107 ± 0.004 | 0.28 | 0.28 |
+| 8 | 0.495 ± 0.027 | 0.130 ± 0.006 | **0.126 ± 0.005** | 0.26 | 0.26 |
+| 12 | 0.736 ± 0.093 | **0.256 ± 0.095** | 0.258 ± 0.093 | 0.35 | 0.35 |
+
+Per seed, at 12 m/s:
+
+| Arm | Seed 0 | Seed 1 | Seed 2 |
+|---|---|---|---|
+| Stock | 0.796 | 0.806 | 0.604 |
+| NF | 0.249 | 0.375 | 0.144 |
+| NF-Constant | 0.250 | 0.376 | 0.149 |
+
+- Even the worst single seed (seed 1) is at 0.47 × stock.
+- Mean 3D error:
+  - stock 0.299 / 0.378 / 0.495 / 0.737 m;
+  - NF 0.084 / 0.106 / 0.131 / 0.257 m;
+  - NF-Constant 0.086 / 0.107 / 0.127 / 0.260 m.
+- Raw values are in `runs/eval/summary.json`. It is not committed; regenerate it with `just eval && just report`.
+
+### NF vs NF-Constant
+
+**At the tuned gain (q = 5) they are equal.** The differences are within one standard deviation at every wind.
+
+The reason is the adaptation rate:
+
+- The tuned observer is fast: steady-state bandwidth √(q/r) ≈ 30 rad/s.
+- At that rate the adapted constant follows the residual almost as soon as it changes.
+- The learned basis then has little left to explain.
+
+This matches T7's minimal sim, where NF-Constant matched or beat NF.
+
+**When adaptation is slow, the basis does carry information.** Secondary arms, not part of the pass bar, ran
+the same matrix at q = 0.05 for both modes:
+
+| Wind (m/s) | NF, q 0.05 | NF-Constant, q 0.05 | NF / NF-Const |
+|---|---|---|---|
+| 0 | 0.096 | 0.119 | 0.81 |
+| 4 | 0.125 | 0.150 | 0.83 |
+| 8 | 0.150 | 0.179 | 0.84 |
+| 12 | 0.272 | 0.303 | 0.90 |
+
+Both slow arms are worse than the fast ones.
+
+Offline, the learned basis also predicts the next residual better:
+
+- Training validation, one-step MSE on the 6 held-out flights at the deployed gain: NF 0.38 vs
+  NF-Constant 0.44 (m/s²)². Without learning (prediction 0) it is 10.7.
+- On-board, the one-step MSE is 0.098 / 0.133 / 0.293 / 1.65 for NF and 0.105 / 0.144 / 0.306 / 1.67 for
+  NF-Constant, at 0 / 4 / 8 / 12 m/s.
+
+So NF's better prediction exists but does not turn into better tracking once the observer is fast. A real
+aircraft is different on two counts:
+
+- Real accelerometers are noisier.
+- Vibration may force a lower q.
+
+At a lower q, the slow-gain result above suggests the basis would be worth having.
+
+### Integration checks
+
+- **The on-board prediction is the crate.** The `NFO.P*` values ArduPilot logged in flight equal a host replay
+  of the Rust library on the logged `NFI`/`NFO` inputs. The match is bit-exact (relative error 0) in all 24 NF and
+  NF-Constant evaluation flights (`just parity`).
+- **`NFLY_ENABLE 0` flies like unpatched ArduPilot.**
+  - The same stock conditions were flown with a binary built *without* the library (`just stockcheck`;
+    `AP_NEURALFLY_ENABLED` 0).
+  - At 0 m/s, seeds 0-2: 0.293 / 0.299 / 0.307 m. The patched build gave 0.293 / 0.298 / 0.306 m.
+  - At 8 m/s: 0.523 / 0.459 / 0.504 m. The patched build gave 0.523 / 0.458 / 0.503 m.
+  - The remaining ≤ 1 mm comes from MAVLink command timing. SITL is not deterministic through the Python link.
+- **Bit-for-bit is by construction.** With `NFLY_ENABLE 0`:
+  - `AC_NeuralFly::update()` returns before computing anything;
+  - the position controller's feedforward flag stays false, so its arithmetic is unchanged.
+  - A build without `NFLY_RUST_LIB` compiles all of it out.
+  - This was not checked by a deterministic replay.
+- **The clamp is active at 12 m/s.** At 12 m/s, NFLY_ACC_MAX = 8 m/s² clamped 25-34 % of the steps. The mean
+  |horizontal feedforward| was 6.3 m/s². The 12 m/s result is therefore partly limited by the clamp and by the
+  45° lean limit. ACC_MAX was not changed after seeing this, so that the evaluation stays unbiased.
+
+### Tuning (training wind 6 m/s, random path, 2 seeds; mean horizontal error, m)
+
+| q | 0.01 | 0.05 | 0.2 | 1 | 5 | 20 | 100 |
+|---|---|---|---|---|---|---|---|
+| NF | 0.168 | 0.157 | 0.151 | 0.148 | 0.146 | 0.146 | 0.145 |
+| NF-Constant | 0.217 | 0.178 | 0.163 | 0.151 | 0.147 | 0.146 | 0.145 |
+
+- Stock was 0.283 m.
+- The first grid (0.01-1) put both optima at its edge, so it was extended to 100.
+- Selection rule, written down after seeing the extended grid: take the smallest q within 2 % of the best. That
+  gives q = 5 for both modes. R = 0.005, λ = 0.01 and ACC_MAX = 8 were not tuned.
+
+### Training data and basis
+
+- **Flights.** 24 SITL flights in log-only mode (`NFLY_ENABLE 2`, stock control), 58 min of 50 Hz data in total.
+  - Winds 0, 2, 4, 6, 8 and 10 m/s.
+  - Directions are random.
+  - Turbulence 0.5, 1.0 or 1.5 m/s.
+  - Per wind: 2 figure-8s (random size 8-14 m, period 18-30 s, orientation) and 2 random-waypoint flights
+    (150 s each).
+- **Split.** Each flight is one DAIML condition. 18 flights for training (108,729 samples), 6 held out (one
+  random-waypoint flight per wind).
+- **DAIML.** Written from the paper:
+  - basis 11-50-60-50-2 ReLU plus a constant;
+  - least-squares adaptation on K = 64 samples, loss on B = 256;
+  - spectral norm ≤ 2, Adam 5e-4, 1500 epochs, 3 seeds.
+  - **The adversarial term was not implemented** (α = 0). T7 found it inert on the authors' data.
+- **Selection.** Seed 0 had the best validation score (0.3825 vs 0.4024 and 0.3918).
+- **Size.** 6,812 parameters, about 27 kB as f32. `weights.rs` is 121 kB of source.
+- **Compute.** About 6.7 k MAC per step.
+  - Host (Apple silicon): 1.0 µs per `nf_step` (`cargo test --release -- --ignored`).
+  - Cortex-M7 at 480 MHz: projected, not measured, at about 15-30 µs per step. At 50 Hz that is under 0.2 % of
+    the CPU.
+
+### Not done or not verified
+
+- **The Cube Orange build was not run.** The Rust target `thumbv7em-none-eabihf` is not installed, and
+  `arm-none-eabi-gcc` is absent. The ChibiOS link of a Rust static library is therefore untested. Watch for
+  duplicate compiler-builtins symbols and for `--gc-sections` behaviour.
+- **No real-aircraft data.** The basis has learned only SITL's drag model, and real flight logs are needed. The
+  gains were tuned on a noise-free-ish simulated IMU.
+- **The paper's tracking-error term is not implemented.** Neither is the adversarial term.
+- **ACC_MAX and the 45° lean limit bind at 12 m/s.** The effect of raising either was not explored.
+- **The tracking metric uses the EKF position.** That is what the controller sees. In SITL with GPS it is close
+  to the truth, but the error against the truth was not separately measured.

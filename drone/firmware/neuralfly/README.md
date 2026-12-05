@@ -63,8 +63,8 @@ throttle_out / hover · g ─┤ residual acceleration r (m/s², NED), averaged 
 | `ENABLE` | 0 | 0 off (stock); 1 adapt and apply feedforward; 2 adapt and log only |
 | `MODE` | 0 | 0 learned basis (NF); 1 constant (NF-Constant) |
 | `LAMBDA` | 0.01 1/s | forgetting rate |
-| `Q` | see `nf_params.py` | process noise (higher adapts faster) |
-| `R` | see `nf_params.py` | measurement noise (higher adapts slower) |
+| `Q` | 5 | process noise (higher adapts faster); tuned in SITL on a training wind |
+| `R` | 0.005 | measurement noise (higher adapts slower) |
 | `ACC_MAX` | 8 m/s² | clamp on the predicted residual |
 | `SLEW` | 10 m/s³ | slew limit on the applied feedforward |
 | `OPTIONS` | 0 | bit 0: horizontal feedforward only |

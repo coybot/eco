@@ -37,6 +37,24 @@ def default_cfgs():
     return out
 
 
+def onboard_check(lib, path):
+    """Rust replay on the logged features vs the prediction ArduPilot logged in flight (NFO.P*).
+    Gains are taken from the flight's own parameters. Returns (rel_err, n_clamped, n)."""
+    z = np.load(path)
+    meta = json.loads(str(z["meta"]))
+    from nf_params import DEFAULTS
+    mode = int(meta.get("nfly_mode", 0))
+    d = dict(DEFAULTS[mode])
+    for kv in meta.get("param", []):
+        k, v = kv.split("=")
+        key = {"NFLY_LAMBDA": "lam", "NFLY_Q": "q", "NFLY_R": "r", "NFLY_ACC_MAX": "a_max"}.get(k)
+        if key:
+            d[key] = float(v)
+    rs = nf_ctypes.run_sequence(lib, z["X"], z["Y"], z["dt"], d["lam"], d["q"], d["r"], d["p0"], d["a_max"], mode)
+    rel = float(np.abs(rs - z["P"]).max() / max(float(np.abs(z["P"]).max()), 1e-6))
+    return rel, int((z["status"] == 1).sum()), len(rs)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("data", nargs="*")
@@ -57,8 +75,18 @@ def main(argv=None):
             rows.append(dict(seq=name, mode=cfg["mode"], steps=len(X), rel_err=rel, scale_mss=scale))
             print("%-40s mode %d steps %6d  max rel err %.2e (scale %.3f m/s^2)" % (name, cfg["mode"], len(X), rel, scale))
     print("worst %.2e -> %s (bar %.0e)" % (worst, "PASS" if worst <= TOL else "FAIL", TOL))
+    onboard = []
+    for p in a.data:
+        z = np.load(p)
+        if "P" in z and int(json.loads(str(z["meta"])).get("nfly_enable", 0)) == 1:
+            rel, nclamp, n = onboard_check(lib, p)
+            onboard.append(dict(seq=p, rel_err=rel, clamped=nclamp, steps=n))
+            print("on-board vs Rust replay %-28s rel err %.2e (clamped %d of %d steps)" % (
+                os.path.basename(os.path.dirname(os.path.abspath(p))), rel, nclamp, n))
+    if onboard:
+        print("on-board worst %.2e" % max(r["rel_err"] for r in onboard))
     if a.json:
-        json.dump(dict(rows=rows, worst=worst, tol=TOL, weights_id="0x%08x" % lib.nf_weights_id()), open(a.json, "w"), indent=1)
+        json.dump(dict(rows=rows, worst=worst, tol=TOL, onboard=onboard, weights_id="0x%08x" % lib.nf_weights_id()), open(a.json, "w"), indent=1)
     return 0 if worst <= TOL else 1
 
 
