@@ -80,6 +80,9 @@ DN_HIDDEN = 192
 DN_KP = 1.5
 GRAVITY = 9.81
 DEFAULT_ONNX = "depthnav_small_yaw.onnx"
+# small_yaw fine-tuned on a multirotor response model (ArduCopter SITL fit; see
+# drone/sim/results/depthnav/FINETUNE.md). Placed by setup_models.py --depthnav-onnx ... --name.
+MR_ONNX = "depthnav_small_yaw_mr.onnx"
 
 
 def _rot_x(a: float) -> np.ndarray:
