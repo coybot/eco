@@ -80,7 +80,7 @@ The VIO is not usable when the camera is near the ground. A track that starts
 with the camera below about 0.6 m stays mis-scaled after the climb. The D435i
 on the quadcopter is about 0.25 m above the ground when landed. So the
 aircraft takes off and lands on another source and uses the VIO only higher up.
-See `drone/sim/results/vio_cuvslam/RESULTS.md`, bars (c) and (c2). In SITL
+See `drone/sim/results/vio_cuvslam/RESULTS.md`, bars (c), (c2) and (c3). In SITL
 (c2) passed 4 of 4 runs with the camera 0.25 m above the ground at rest.
 
 How it works (`drone/common/vio_handover.py`):
@@ -96,21 +96,24 @@ How it works (`drone/common/vio_handover.py`):
 
 Prerequisites:
 
-- **An optical flow sensor. The quadcopter has none today.** Without it,
-  set 1 has no horizontal source. Take-off and landing are then ALT_HOLD-grade.
-- A working downward rangefinder (`RNGFNDn_ORIENT 25`). The quadcopter has two.
+- **The ARK Flow** (DroneCAN optical flow and rangefinder) on the Cube Orange
+  CAN1 port. Fit it and calibrate it with `FLOW_SENSOR.md`. Without a flow
+  sensor, set 1 has no horizontal source. Take-off and landing are then ALT_HOLD-grade.
+- The ARK rangefinder as RNGFND1 (`RNGFND1_ORIENT 25`). The companion reads
+  only DISTANCE_SENSOR id 0 (`vio.handover.rangefinder_id: 0`).
 
 To set it up:
 
-1. Fit the flow sensor. Calibrate it with the ArduPilot flow-sensor setup page.
-2. Apply `params/gps_denied_extnav.param`, then `params/gps_denied_vio_handover.param`.
+1. Fit and calibrate the ARK Flow. Do sections 1 to 6 of `FLOW_SENSOR.md`.
+2. Make sure that the FC has `params/gps_denied_extnav.param`,
+   `params/ark_flow_dronecan.param` and `params/gps_denied_vio_handover.param`.
    Do not apply `params/gps_denied_flow_fallback.param` as well.
-3. Set `FLOW_TYPE` to the type of the fitted sensor. Reboot the FC.
+3. Make sure that `FLOW_TYPE` is 6 and `RNGFND1_TYPE` is 24.
 4. Put the aircraft on the ground. Measure the camera's height above the
-   ground. Read the downward rangefinder in the heartbeat or the GCS.
+   ground. Read DISTANCE_SENSOR id 0 (RNGFND1) in the GCS.
 5. In `config.yaml`, set `vio.handover.enabled: true`. Set
    `vio.handover.rangefinder_to_camera_m` to the camera height minus the
-   rangefinder reading.
+   rangefinder reading. Keep `vio.handover.rangefinder_id` at 0.
 6. Leave `vio.fallback_source_set` unset. The handover selects the sets itself.
 7. Restart `drone-api`. The heartbeat `vio.handover` block shows the state,
    the source set and the camera height.
