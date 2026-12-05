@@ -45,6 +45,13 @@ the body frame; yaw rate is ``yaw_gain`` x the heading error, capped at the clas
 yaw rate. Descent stops below ``altitude_floor_m``. ArduPilotActuator applies its
 own speed, yaw-rate and altitude limits on top.
 
+Align first. depthnav's episodes always start facing the goal (spawn heading = goal
+bearing + N(0, 0.2 rad)), so its camera always looks where it is about to fly. At the
+start of each goal the wrapper therefore hovers and turns toward the goal until the
+heading error is under ``align_first_rad`` (0.35 rad), then starts the policy. Without
+this, a vehicle facing away flies toward the goal while looking elsewhere (see RESULTS:
+dn_noalign). ``align_first_rad: null`` turns it off.
+
 Camera. Needs a FORWARD-facing metric depth camera. The aircraft's D435i points
 down today, so flying this needs a remount or a second camera (a hardware decision).
 The source is chosen by RealSense serial in the mission's ``sensor`` section; any
@@ -252,6 +259,7 @@ class DepthnavController:
                  mount_pitch_deg: float = 0.0, near_m: float = 0.05, far_m: float = 10.0,
                  max_frame_age_s: float = 0.5, leash_mps: float = 1.0, yaw_gain: float = 4.0,
                  altitude_floor_m: float = 0.8, threads: int = 1,
+                 align_first_rad: Optional[float] = 0.35,
                  image_fn: Optional[Callable[[], Optional[np.ndarray]]] = None,
                  clock: Optional[Callable[[], float]] = None, policy=None):
         import time
@@ -270,6 +278,7 @@ class DepthnavController:
         self.leash = float(leash_mps)
         self.yaw_gain = float(yaw_gain)
         self.altitude_floor_m = altitude_floor_m
+        self.align_first_rad = align_first_rad
         self.clock = clock or time.monotonic
         self._goal = None
         self.last_image: Optional[np.ndarray] = None
@@ -282,6 +291,7 @@ class DepthnavController:
         self.policy.reset()
         self._psi0 = None                       # START frame heading (ENU rad)
         self._v_ref = None
+        self._aligning = self.align_first_rad is not None
         self.last_thrust_w = np.array([0.0, 0.0, GRAVITY])
         self.last_yaw_cmd = None
 
@@ -319,6 +329,18 @@ class DepthnavController:
         if self._goal is None or float(np.linalg.norm(goal - self._goal)) > 1e-3:
             self._goal = goal.copy()
             self._start_episode(pos, goal, yaw, vel)
+
+        if self._aligning:                   # hover and turn to face the goal first
+            d = goal - pos
+            err = _wrap(math.atan2(d[1], d[0]) - yaw) if math.hypot(d[0], d[1]) > 1e-3 else 0.0
+            if abs(err) > self.align_first_rad:
+                self._v_ref = vel.copy()
+                rate = float(np.clip(self.yaw_gain * err, -vc.max_yaw_rate_radps,
+                                     vc.max_yaw_rate_radps))
+                return np.array([0.0, 0.0, 0.0, rate], dtype=np.float32)
+            self._aligning = False
+            self._start_episode(pos, goal, yaw, vel)
+            self._aligning = False
 
         img = self.image()
         self.last_image = img
@@ -377,7 +399,7 @@ def build_controller(spec: Optional[dict], frame_source: Optional[Callable] = No
     """config -> controller. ``spec`` is ``autonomy_fallback.controller``:
     ``None`` / ``{type: potential_field}`` -> l5_core.reactive_goto_controller() (default);
     ``{type: depthnav, onnx: PATH, target_speed_mps, near_m, far_m, leash_mps,
-    yaw_gain, altitude_floor_m, threads}`` -> DepthnavController."""
+    yaw_gain, altitude_floor_m, threads, align_first_rad}`` -> DepthnavController."""
     spec = dict(spec or {})
     kind = str(spec.get("type", "potential_field")).lower()
     if kind in ("potential_field", "reactive", "default"):
@@ -392,6 +414,7 @@ def build_controller(spec: Optional[dict], frame_source: Optional[Callable] = No
     if onnx and base_dir is not None and not Path(onnx).is_absolute():
         onnx = str(Path(base_dir) / onnx)
     kw = {k: spec[k] for k in ("target_speed_mps", "near_m", "far_m", "leash_mps", "yaw_gain",
-                               "altitude_floor_m", "threads", "max_frame_age_s") if k in spec}
+                               "altitude_floor_m", "threads", "max_frame_age_s",
+                               "align_first_rad") if k in spec}
     return DepthnavController(onnx_path=onnx, frame_source=frame_source, control_dt=control_dt,
                               mount_pitch_deg=mount_pitch_deg, **kw)

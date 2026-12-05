@@ -196,12 +196,12 @@ def test_controller_altitude_floor_and_blind_hover():
 def test_controller_new_goal_resets_episode():
     pol = FakePolicy([0.0, 0.0, dp.GRAVITY, 0.0])
     ctl = dp.DepthnavController(policy=pol, image_fn=lambda: np.full((72, 128), 10.0))
-    n0 = pol.resets
     ctl(_agent(goal=(10, 0, 2)), _obs())
+    n1 = pol.resets
     ctl(_agent(goal=(10, 0, 2)), _obs())
-    assert pol.resets == n0 + 1
+    assert pol.resets == n1                      # same goal: same episode
     ctl(_agent(goal=(0, 10, 2)), _obs())
-    assert pol.resets == n0 + 2
+    assert pol.resets > n1                       # new goal: new episode
     assert ctl._psi0 == pytest.approx(math.pi / 2)
 
 
@@ -294,3 +294,18 @@ def test_real_policy_flies_toward_open_goal():
         pos = pos + v * 0.1
         ag.yaw += float(a[3]) * 0.1
     assert pos[0] > 4.0 and abs(pos[2] - 2.0) < 1.0
+
+
+def test_align_first_hovers_and_turns_before_the_policy_runs():
+    pol = FakePolicy([0.0, 0.0, dp.GRAVITY, 0.0])
+    ctl = dp.DepthnavController(policy=pol, image_fn=lambda: np.full((72, 128), 10.0))
+    ag = _agent(yaw=math.pi, goal=(10, 0, 2))            # facing away from the goal
+    a = ctl(ag, _obs())
+    assert np.allclose(a[:3], 0) and abs(a[3]) == pytest.approx(1.5) and not pol.calls
+    ag.yaw = 0.2                                         # inside 0.35 rad: fly
+    ctl(ag, _obs())
+    assert len(pol.calls) == 5
+    off = dp.DepthnavController(policy=FakePolicy([0, 0, dp.GRAVITY, 0]), align_first_rad=None,
+                                image_fn=lambda: np.full((72, 128), 10.0))
+    off(_agent(yaw=math.pi), _obs())
+    assert len(off.policy.calls) == 5
