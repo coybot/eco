@@ -220,6 +220,32 @@ is the same checkout configured without the library, so `AP_NEURALFLY_ENABLED` i
    keeps only `nf_*` global. After the fix, the symbol diff against stock shows only Neural-Fly code, plus
    one local `__aeabi_memclr4` (174 B) used by the Rust code.
 
+### SITL re-check after the final patches (2026-12-04)
+
+Patch 0004 and `build_ardupilot.sh` changed after the SITL campaign. I re-applied 0001-0004 (plus the
+mac-build-only patch) to a clean checkout at dbe79216 with the script and rebuilt SITL.
+
+- The patched source tree is identical to the one the campaign used (`git diff` is empty). A second build
+  into a fresh output directory gives a bit-identical binary. The binary hash still differs from the
+  campaign's, because the rebased commits change the embedded git hash.
+- **No symbol shadowing in SITL.** Against the stock SITL build, the patched binary has 17 new defined
+  symbols, all Neural-Fly (`AC_NeuralFly`, `update_neuralfly`, `nf_*`, the Rust `basis`/`step`/`dot`). No
+  stock symbol is missing, and the dylib-imported symbol lists (`sinf`, `powf`, `memcpy`, ...) are identical.
+  The host Rust archive (aarch64-apple-darwin) exports compiler-rt helpers, but no libm or mem functions, and
+  none of them are linked. The symbol hiding is therefore applied to the Cube path only. The earlier SITL
+  numbers were not affected.
+- **8 m/s, seed 1, re-flown** with the rebuilt binary (mean horizontal error, m):
+
+  | Arm | Campaign | Re-fly |
+  |---|---|---|
+  | Stock | 0.458 | 0.457 |
+  | NF | 0.129 | 0.129 |
+  | NF-Constant | 0.122 | 0.121 |
+
+  All three agree within 1.3 mm. SITL with streamed MAVLink targets is not bit-reproducible: the send lag
+  differs from run to run (NF-Constant had one 190 ms send stall in the re-fly). That is the size of the
+  difference.
+
 ### Not done or not verified
 
 - **The Cube Orange firmware was built, not flashed or run.** No on-target timing, no HIL, no flight.
