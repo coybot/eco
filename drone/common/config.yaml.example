@@ -114,3 +114,52 @@ autonomy_fallback:
   mission_file: fallback_mission.yaml
   control_hz: 10
   max_duration_s: 900           # then RTL, whatever the mission says
+
+# Visual-inertial odometry as the flight controller's position source
+# (vio_bridge.py + the cuVSLAM sidecar vio_cuvslam.py). OFF unless enabled.
+# The sidecar runs in its own Python 3.10 venv under its own systemd unit
+# (drone/platforms/orin/VIO_SIDECAR.md) and reads the `sidecar:` block below;
+# the daemon reads the rest. The FC needs ExternalNav params
+# (drone/platforms/orin/params/gps_denied_extnav.param) before this does anything.
+vio:
+  enabled: false
+  source: udp                   # udp = vio_cuvslam.py sidecar; ros2 = Isaac ROS topic (ros2_topic)
+  udp_port: 14660               # localhost only, both sides
+  # ros2_topic: /visual_slam/tracking/odometry
+  message: odometry             # MAVLink 2 ODOMETRY; 'vision' = VISION_POSITION/SPEED_ESTIMATE
+  rate_hz: 30                   # to the FC; <= 50 (EKF3 drops samples closer than 20 ms)
+  # How the sidecar's poses are expressed (see vio_bridge.FrameConvention).
+  # The sidecar sends the LEFT IR camera's optical frame (x right, y down,
+  # z out of the lens) in a gravity-aligned world (z down, x = the nose at
+  # start for the mounts below), velocity in that world.
+  convention:
+    world: FRD
+    child: OPTICAL
+    # The camera in the body, ZYX degrees. D435i looking straight DOWN with the
+    # top of the image toward the nose: [0, -90, 0]. Looking forward: [0, 0, 0].
+    mount_rpy_deg: [0, -90, 0]
+  # The EKF corrects for where the camera sits with VISO_POS_X/Y/Z (FC params),
+  # and for the pipeline delay with VISO_DELAY_MS - set both on the FC.
+  watchdog:                     # any of these stops the stream; the EKF falls back
+    stall_timeout_s: 0.25       # no new pose this long (ArduPilot times out at 0.3 s)
+    max_latency_s: 0.3          # newest pose older than this when it would be sent
+    min_quality: 20             # sidecar quality = tracked features, capped at 100
+    max_pos_std_m: 1.0          # sqrt(trace) of the position covariance
+    jump_m: 0.5                 # off its velocity prediction without a reset flag
+    recover_samples: 5          # good poses in a row before streaming again
+  # fallback_source_set: 2      # ask the FC for EKF source set 2 when VIO is lost
+  sidecar:                      # read by vio_cuvslam.py only
+    camera_serial: ""           # D435i serial (rs-enumerate-devices); "" = the only D435i
+    width: 848
+    height: 480
+    fps: 30
+    gyro_hz: 200                # D435i: 200 or 400
+    accel_hz: 250               # D435i: 63 or 250 (interpolated onto gyro times)
+    async_sba: true             # bundle adjustment off the tracking thread (flight setting)
+    # IMU noise, continuous time. BMI055 datasheet values x5 for airframe vibration;
+    # replace with an Allan-variance fit of THIS camera on THIS airframe.
+    imu_noise:
+      gyroscope_noise_density: 1.2e-3      # rad/s/sqrt(Hz)
+      gyroscope_random_walk: 2.0e-5        # rad/s^2/sqrt(Hz)
+      accelerometer_noise_density: 7.0e-3  # m/s^2/sqrt(Hz)
+      accelerometer_random_walk: 3.0e-3    # m/s^3/sqrt(Hz)

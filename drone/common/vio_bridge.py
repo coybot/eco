@@ -83,6 +83,11 @@ USE
     bridge.healthy, bridge.health()                  # watchdog state
     bridge.stop(); src.stop()
 
+On the aircraft the daemon does this from config.yaml's `vio:` section
+(start_from_config): the cuVSLAM sidecar (vio_cuvslam.py, its own Python 3.10
+venv) sends one UDP datagram per frame to UdpOdometrySource on localhost.
+The wire format is defined below (VIO_UDP_FORMAT).
+
 Python 3.8 (the companion's): no 3.9+ syntax or stdlib.
 """
 from __future__ import annotations
@@ -90,6 +95,7 @@ from __future__ import annotations
 import math
 import queue
 import random
+import struct
 import threading
 import time
 from dataclasses import dataclass
@@ -975,3 +981,271 @@ class NoisyTruthSource:
             except Exception as e:
                 _log(f"simulated source failed: {e!r}")
             self._stop.wait(period)
+
+
+# =============================================================================
+# The sidecar's wire format (vio_cuvslam.py -> UdpOdometrySource)
+# =============================================================================
+#
+# cuVSLAM needs Python 3.10 and CUDA libraries the daemon does not have, so it
+# runs as its own process (vio_cuvslam.py, its own venv) and sends one UDP
+# datagram per tracked frame to the daemon on localhost. Both sides import
+# this module, so the format lives in exactly one place.
+#
+# One datagram = one little-endian struct, VIO_UDP_SIZE bytes:
+#   magic        4s   b'CVIO'
+#   version      u8   1
+#   flags        u8   VIO_FLAG_* below
+#   quality      i8   -1 failed, 0 unknown, 1..100 (100 best)
+#   spare        u8
+#   reset_count  u32  bumps every time the sender's world frame jumps
+#   seq          u32  datagram counter (gaps = lost datagrams)
+#   t_valid      f64  time.monotonic() seconds at which the pose was VALID
+#                     (camera exposure), on the receiving host's clock: the
+#                     sender runs on the same host, and CLOCK_MONOTONIC is
+#                     shared by every process on it
+#   t_sent       f64  time.monotonic() when sent (pipeline latency = t_sent - t_valid)
+#   position     3 f64  m, sender's world frame (FrameConvention.world)
+#   orientation  4 f64  (w, x, y, z), child -> world (FrameConvention.child)
+#   velocity     3 f32  m/s in the WORLD frame; NaN if none
+#   ang_velocity 3 f32  rad/s in the WORLD frame; NaN if none
+#   pose_var     6 f32  variances (x, y, z m^2, rot about x, y, z rad^2) in the
+#                       world frame; NaN if unknown
+#   track_ms     f32  the tracker's own time for this frame (diagnostics)
+
+VIO_UDP_MAGIC = b'CVIO'
+VIO_UDP_VERSION = 1
+VIO_UDP_FORMAT = '<4sBBbBIIdd3d4d3f3f6ff'
+VIO_FLAG_RESET = 0x01        # this sample's world frame is not the previous one's
+VIO_FLAG_LOST = 0x02         # the tracker has no pose: position / orientation are meaningless
+VIO_UDP_DEFAULT_PORT = 14660
+
+VIO_UDP_SIZE = struct.calcsize(VIO_UDP_FORMAT)
+
+
+@dataclass
+class VioDatagram:
+    """One decoded sidecar datagram (see the format above)."""
+    seq: int
+    t_valid: float
+    t_sent: float
+    position: Sequence[float]
+    orientation: Sequence[float]
+    velocity: Optional[Sequence[float]] = None
+    angular_velocity: Optional[Sequence[float]] = None
+    pose_var: Optional[Sequence[float]] = None
+    quality: int = 0
+    reset_counter: int = 0
+    reset: bool = False
+    lost: bool = False
+    track_ms: float = NAN
+
+
+def _nan3(v):
+    return (NAN, NAN, NAN) if v is None else tuple(float(c) for c in v)
+
+
+def _finite_or_none(v):
+    if v is None or not all(math.isfinite(c) for c in v):
+        return None
+    return tuple(v)
+
+
+def encode_vio_datagram(d: VioDatagram) -> bytes:
+    flags = (VIO_FLAG_RESET if d.reset else 0) | (VIO_FLAG_LOST if d.lost else 0)
+    pose_var = (NAN,) * 6 if d.pose_var is None else tuple(float(c) for c in d.pose_var)
+    if len(pose_var) != 6:
+        raise ValueError("pose_var needs 6 variances")
+    return struct.pack(
+        VIO_UDP_FORMAT, VIO_UDP_MAGIC, VIO_UDP_VERSION, flags,
+        int(max(-1, min(100, d.quality))), 0, int(d.reset_counter) & 0xFFFFFFFF,
+        int(d.seq) & 0xFFFFFFFF, float(d.t_valid), float(d.t_sent),
+        *(float(c) for c in d.position), *(float(c) for c in d.orientation),
+        *_nan3(d.velocity), *_nan3(d.angular_velocity), *pose_var, float(d.track_ms))
+
+
+def decode_vio_datagram(data: bytes) -> VioDatagram:
+    """Raises ValueError on anything that is not a version-1 datagram."""
+    if len(data) != VIO_UDP_SIZE:
+        raise ValueError(f"datagram is {len(data)} bytes, expected {VIO_UDP_SIZE}")
+    f = struct.unpack(VIO_UDP_FORMAT, data)
+    if f[0] != VIO_UDP_MAGIC:
+        raise ValueError(f"bad magic {f[0]!r}")
+    if f[1] != VIO_UDP_VERSION:
+        raise ValueError(f"datagram version {f[1]}, this bridge speaks {VIO_UDP_VERSION}")
+    flags = f[2]
+    return VioDatagram(
+        seq=f[6], t_valid=f[7], t_sent=f[8], position=f[9:12], orientation=f[12:16],
+        velocity=_finite_or_none(f[16:19]), angular_velocity=_finite_or_none(f[19:22]),
+        pose_var=_finite_or_none(f[22:28]), quality=f[3], reset_counter=f[5],
+        reset=bool(flags & VIO_FLAG_RESET), lost=bool(flags & VIO_FLAG_LOST), track_ms=f[28])
+
+
+def datagram_to_sample(d: VioDatagram, now: Optional[float] = None) -> OdomSample:
+    """A datagram as an OdomSample. A t_valid from the future (it cannot be,
+    on one host, but a bad sender could) is clamped to now: ArduPilot's
+    timestamp filter would otherwise learn a negative lag."""
+    now = time.monotonic() if now is None else now
+    return OdomSample(t=min(d.t_valid, now), position=d.position, orientation=d.orientation,
+                      velocity=d.velocity, angular_velocity=d.angular_velocity,
+                      pose_covariance=d.pose_var, quality=d.quality,
+                      reset_counter=d.reset_counter, reset=d.reset)
+
+
+class UdpOdometrySource:
+    """Receives the VIO sidecar's datagrams on localhost and feeds the bridge.
+
+    The bridge's convention must use velocity_frame='world' (the sidecar sends
+    world-frame velocity). Datagrams flagged LOST are counted, not submitted:
+    the bridge's stall watchdog then stops the stream within stall_timeout_s,
+    exactly as if the sidecar had died. Binds 127.0.0.1 only - nothing off
+    the vehicle may inject poses into the flight controller.
+    """
+
+    def __init__(self, bridge: VioBridge, port: int = VIO_UDP_DEFAULT_PORT,
+                 host: str = '127.0.0.1', clock: Callable[[], float] = time.monotonic):
+        import socket
+        if bridge.convention.velocity_frame != 'world':
+            raise ValueError("UdpOdometrySource sends world-frame velocity: build the bridge's "
+                             "FrameConvention with velocity_frame='world'")
+        self.bridge = bridge
+        self._clock = clock
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((host, int(port)))
+        self.sock.settimeout(0.1)
+        self.port = self.sock.getsockname()[1]
+        self.stats = {'datagrams': 0, 'bad': 0, 'lost_flagged': 0, 'submitted': 0,
+                      'rejected': 0, 'seq_gaps': 0}
+        self.last = None             # newest decoded datagram
+        self._last_seq = None
+        self._last_bad = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name='vio-udp', daemon=True)
+        self._thread.start()
+
+    def handle(self, data: bytes) -> bool:
+        """Decode one datagram and submit it (the receive thread calls this;
+        tests call it directly). True if the bridge accepted a sample."""
+        self.stats['datagrams'] += 1
+        try:
+            d = decode_vio_datagram(data)
+        except (ValueError, struct.error) as e:
+            self.stats['bad'] += 1
+            if self._last_bad != str(e):
+                self._last_bad = str(e)
+                _log(f"UDP: dropped a datagram: {e}")
+            return False
+        if self._last_seq is not None and d.seq != (self._last_seq + 1) & 0xFFFFFFFF:
+            self.stats['seq_gaps'] += 1
+        self._last_seq = d.seq
+        self.last = d
+        if d.lost:
+            self.stats['lost_flagged'] += 1
+            return False
+        ok = self.bridge.submit(datagram_to_sample(d, self._clock()))
+        self.stats['submitted' if ok else 'rejected'] += 1
+        return ok
+
+    def health(self) -> dict:
+        d = self.last
+        return {'port': self.port, 'stats': dict(self.stats),
+                'tracker_lost': None if d is None else d.lost,
+                'track_ms': None if d is None or not math.isfinite(d.track_ms) else round(d.track_ms, 2),
+                'latency_ms': None if d is None else round((d.t_sent - d.t_valid) * 1e3, 1)}
+
+    def _run(self):
+        import socket
+        while not self._stop.is_set():
+            try:
+                data = self.sock.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                if self._stop.is_set():
+                    return
+                continue
+            try:
+                self.handle(data)
+            except Exception as e:     # never let one datagram kill the receiver
+                _log(f"UDP: datagram handling failed: {e!r}")
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(1.0)
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+# =============================================================================
+# Runtime wiring from config.yaml's `vio:` section (daemon.py)
+# =============================================================================
+
+class VioRuntime:
+    """A running bridge plus its source, built by start_from_config()."""
+
+    def __init__(self, bridge: VioBridge, source):
+        self.bridge = bridge
+        self.source = source
+
+    def health(self) -> dict:
+        h = self.bridge.health()
+        out = {'healthy': h['healthy'], 'reason': h['reason'], 'resetCounter': h['reset_counter'],
+               'rateHz': h['rate_hz_measured'], 'lastSampleAgeS': h['last_sample_age_s'],
+               'quality': h['last_quality'], 'sent': h['stats']['sent']}
+        if hasattr(self.source, 'health'):
+            src = self.source.health()
+            out['trackMs'] = src.get('track_ms')
+            out['latencyMs'] = src.get('latency_ms')
+            out['trackerLost'] = src.get('tracker_lost')
+        return out
+
+    def stop(self):
+        for o in (self.source, self.bridge):
+            try:
+                o.stop()
+            except Exception as e:
+                _log(f"stop failed: {e!r}")
+
+
+def start_from_config(cfg: Optional[dict], sender: Optional[Callable] = None,
+                      log: Callable[[str], None] = _log) -> Optional[VioRuntime]:
+    """Build and start the bridge described by config.yaml's `vio:` section.
+
+    Returns None when the section is missing or enabled is false (the
+    default). Raises ValueError on a bad section, so a typo fails loudly at
+    start-up instead of flying without VIO.
+    """
+    cfg = cfg or {}
+    if not cfg.get('enabled', False):
+        return None
+    source_kind = str(cfg.get('source', 'udp')).lower()
+    if source_kind not in ('udp', 'ros2'):
+        raise ValueError(f"vio.source {source_kind!r}: expected 'udp' or 'ros2'")
+    conv_cfg = cfg.get('convention') or {}
+    convention = FrameConvention(
+        world=conv_cfg.get('world', 'FRD' if source_kind == 'udp' else 'FLU'),
+        child=conv_cfg.get('child', 'OPTICAL' if source_kind == 'udp' else 'FLU'),
+        mount_rpy_deg=conv_cfg.get('mount_rpy_deg', (0.0, -90.0, 0.0) if source_kind == 'udp'
+                                   else (0.0, 0.0, 0.0)),
+        velocity_frame='world' if source_kind == 'udp' else conv_cfg.get('velocity_frame', 'child'))
+    wd = cfg.get('watchdog') or {}
+    allowed = {'stall_timeout_s', 'max_latency_s', 'min_quality', 'max_pos_std_m', 'jump_m',
+               'recover_samples'}
+    unknown = set(wd) - allowed
+    if unknown:
+        raise ValueError(f"vio.watchdog: unknown keys {sorted(unknown)}; allowed {sorted(allowed)}")
+    bridge = VioBridge(convention, rate_hz=float(cfg.get('rate_hz', 30.0)),
+                       message=cfg.get('message', 'odometry'), sender=sender,
+                       fallback_source_set=cfg.get('fallback_source_set'), log=log, **wd)
+    if source_kind == 'udp':
+        source = UdpOdometrySource(bridge, port=int(cfg.get('udp_port', VIO_UDP_DEFAULT_PORT)))
+        where = f"UDP 127.0.0.1:{source.port}"
+    else:
+        topic = cfg.get('ros2_topic', '/visual_slam/tracking/odometry')
+        source = Ros2OdometrySource(bridge, topic)
+        where = f"ROS 2 {topic}"
+    bridge.start()
+    log(f"bridge started: {where}, {convention}, {bridge.message} at {bridge.rate_hz:g} Hz")
+    return VioRuntime(bridge, source)

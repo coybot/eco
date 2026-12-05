@@ -71,6 +71,12 @@ VEHICLE_TYPE = config.get('vehicle_type', 'quadcopter')
 # Unset or enabled: false leaves _autonomy None, and every hook below a no-op.
 AUTONOMY_FALLBACK_CFG = config.get('autonomy_fallback') or {}
 
+# Visual-inertial odometry to the flight controller (vio_bridge.py) - default
+# OFF. When enabled, the daemon receives the cuVSLAM sidecar's poses
+# (vio_cuvslam.py, its own venv and systemd unit) on localhost UDP and streams
+# them to ArduPilot as ExternalNav. See config.yaml.example's `vio:` section.
+VIO_CFG = config.get('vio') or {}
+
 # Training data capture — off by default; set record: true in config.yaml to enable.
 _record_cfg = config.get('record', {})
 if _record_cfg is True:
@@ -1204,6 +1210,30 @@ def active_mission_status():
 # ---------------------------------------------------------------------------
 _autonomy = None
 
+# vio_bridge.VioRuntime when vio.enabled, else None.
+_vio = None
+
+
+def _start_vio(cfg):
+    """Start the VIO bridge from config, or return None. A bad `vio:` section
+    is logged as an error and leaves VIO off: the daemon still has to come up
+    for the operator to see why."""
+    if not (cfg or {}).get('enabled', False):
+        return None
+    try:
+        import vio_bridge
+        return vio_bridge.start_from_config(cfg, log=lambda m: logger.info(f"VIO: {m}"))
+    except Exception as e:
+        logger.error(f"VIO bridge did not start ({e!r}); flying without external nav")
+        return None
+
+
+def _stop_vio():
+    global _vio
+    if _vio is not None:
+        _vio.stop()
+        _vio = None
+
 
 def _note_control_plane():
     """Something arrived from the control plane: it is there."""
@@ -1968,6 +1998,11 @@ def publish_heartbeat():
         'capabilities': capabilities,
         'variant': capabilities.get('variant', 'unknown'),
     }
+    if _vio is not None:
+        try:
+            heartbeat['vio'] = _vio.health()
+        except Exception as e:
+            logger.debug(f"Could not read VIO health: {e}")
     
     # Collect telemetry from flight controller
     try:
@@ -2270,7 +2305,7 @@ def build_mqtt_connection():
 
 def main():
     """Main daemon loop."""
-    global _mqtt_connection, _autonomy
+    global _mqtt_connection, _autonomy, _vio
 
     # Load battery configuration from disk
     _load_battery_config()
@@ -2302,6 +2337,7 @@ def main():
         ack_factory_reset_if_pending()
     
     _autonomy = _make_autonomy(AUTONOMY_FALLBACK_CFG)
+    _vio = _start_vio(VIO_CFG)
 
     logger.info(f"Drone {DRONE_ID} ready and listening for commands...")
     
@@ -2330,6 +2366,7 @@ def main():
     except KeyboardInterrupt:
         logger.info("Shutting down...")
         stop_video_streaming(reason="daemon shutdown")
+        _stop_vio()
         disconnect_future = mqtt_connection.disconnect()
         disconnect_future.result()
 
