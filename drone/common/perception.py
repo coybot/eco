@@ -48,6 +48,62 @@ DOMAIN_CLASSES = [
     'drone', 'landing_pad', 'powerline_pole', 'animal', 'boat',
 ]
 
+# VisDrone2019-DET category order (category id - 1). The RF-DETR Nano fine-tune in
+# edge-models/t1-detect was trained on these 10 classes in this order.
+VISDRONE_CLASSES = [
+    'pedestrian', 'people', 'bicycle', 'car', 'van', 'truck', 'tricycle',
+    'awning-tricycle', 'bus', 'motor',
+]
+
+# VisDrone class -> the label the daemon's consumers already use (COCO-style nouns that
+# DistanceEstimator.KNOWN_HEIGHTS, labels_match() and the reasoning loop understand).
+# The raw VisDrone class is kept on the detection as `raw_label`.
+VISDRONE_TO_DAEMON = {
+    'pedestrian': 'person',
+    'people': 'person',
+    'bicycle': 'bicycle',
+    'car': 'car',
+    'van': 'car',
+    'truck': 'truck',
+    'tricycle': 'vehicle',
+    'awning-tricycle': 'vehicle',
+    'bus': 'bus',
+    'motor': 'motorcycle',
+}
+
+
+def yolo_class_names(num_classes: int, metadata_names: Optional[list] = None) -> list:
+    """Class names for a YOLOv8 head with `num_classes` outputs.
+
+    The ONNX file's own `names` metadata wins when it has the right length (ultralytics
+    writes it on export). Otherwise the head size decides: 80 is the stock COCO model,
+    9 is the coybot domain detector (yolov8n_domain_v1/v3). Anything else gets
+    `class_<i>` rather than a wrong name borrowed from another model.
+    """
+    if metadata_names and len(metadata_names) == num_classes:
+        return list(metadata_names)
+    if num_classes == len(COCO_CLASSES):
+        return list(COCO_CLASSES)
+    if num_classes == len(DOMAIN_CLASSES):
+        return list(DOMAIN_CLASSES)
+    return ['class_%d' % i for i in range(num_classes)]
+
+
+def _parse_ultralytics_names(meta: Optional[dict]) -> Optional[list]:
+    """ultralytics stores names as a Python dict literal string: "{0: 'person', ...}"."""
+    if not meta or 'names' not in meta:
+        return None
+    import ast
+    try:
+        names = ast.literal_eval(meta['names'])
+    except (ValueError, SyntaxError):
+        return None
+    if isinstance(names, dict):
+        return [str(names[k]) for k in sorted(names)]
+    if isinstance(names, (list, tuple)):
+        return [str(n) for n in names]
+    return None
+
 
 @dataclass
 class Detection:
@@ -58,16 +114,23 @@ class Detection:
     bbox: tuple             # Bounding box (x1, y1, x2, y2) in pixels
     distance_m: float       # Estimated distance in meters (from object size)
     direction_deg: float    # Direction relative to drone heading (-180 to 180)
-    
+    track_id: Optional[int] = None   # set when perception.tracking is on (mot_tracker)
+    raw_label: Optional[str] = None  # the detector's own class when `label` was mapped
+
     def to_dict(self) -> dict:
         """Convert to dictionary for JSON serialization."""
-        return {
+        d = {
             'label': self.label,
             'confidence': round(self.confidence, 2),
             'bbox': self.bbox,
             'distance_m': round(self.distance_m, 1),
             'direction_deg': round(self.direction_deg, 0)
         }
+        if self.track_id is not None:
+            d['track_id'] = int(self.track_id)
+        if self.raw_label is not None and self.raw_label != self.label:
+            d['raw_label'] = self.raw_label
+        return d
 
 
 class DistanceEstimator:
@@ -119,6 +182,7 @@ class DistanceEstimator:
         'building': 6.0,
         'tree': 6.0,
         'animal': 0.6,
+        'tricycle': 1.6,
     }
     
     # Default focal length in pixels (approximate for 60-70° FOV at 720p)
@@ -202,7 +266,9 @@ class TensorRTDetector:
         self.engine = None
         self.session = None
         self.use_tensorrt = False
-        
+        self._metadata_names = None   # class names stored in the ONNX file, if any
+        self.class_names = None       # resolved on the first output (head size known then)
+
         self._load_model()
     
     def _find_model(self) -> str:
@@ -273,6 +339,12 @@ class TensorRTDetector:
             self.session = ort.InferenceSession(self.model_path, providers=providers)
             self.use_tensorrt = False
             
+            try:
+                meta = self.session.get_modelmeta().custom_metadata_map
+            except Exception:
+                meta = None
+            self._metadata_names = _parse_ultralytics_names(meta)
+
             # Get actual provider being used
             actual_provider = self.session.get_providers()[0]
             print(f"Loaded ONNX model: {self.model_path} (using {actual_provider})")
@@ -328,7 +400,11 @@ class TensorRTDetector:
         
         # Allocate buffers
         d_input = cuda.mem_alloc(input_tensor.nbytes)
-        output_shape = (1, 84, 8400)  # YOLOv8n output shape
+        output_shape = (1, 84, 8400)  # stock YOLOv8n; the 9-class domain head is (1, 13, 8400)
+        try:
+            output_shape = tuple(self.engine.get_binding_shape(1))
+        except Exception:
+            pass
         output = np.empty(output_shape, dtype=np.float32)
         d_output = cuda.mem_alloc(output.nbytes)
         
@@ -364,7 +440,9 @@ class TensorRTDetector:
         # 84 = 4 (bbox) + 80 (class scores)
         # 8400 = number of predictions
         
-        predictions = outputs[0].T  # (8400, 84)
+        predictions = outputs[0].T  # (8400, 4 + num_classes)
+        if self.class_names is None or len(self.class_names) != predictions.shape[1] - 4:
+            self.class_names = yolo_class_names(predictions.shape[1] - 4, self._metadata_names)
         
         # Extract boxes and scores
         boxes = predictions[:, :4]  # x_center, y_center, width, height
@@ -403,7 +481,7 @@ class TensorRTDetector:
         # Apply NMS
         detections = []
         for i in range(len(boxes)):
-            label = COCO_CLASSES[class_ids[i]] if class_ids[i] < len(COCO_CLASSES) else f"class_{class_ids[i]}"
+            label = self.class_names[class_ids[i]]
             confidence = float(max_scores[i])
             bbox = (int(x1[i]), int(y1[i]), int(x2[i]), int(y2[i]))
             detections.append((label, confidence, bbox))
@@ -450,6 +528,150 @@ class TensorRTDetector:
         union = area1 + area2 - intersection
 
         return intersection / union if union > 0 else 0.0
+
+
+class RfDetrDetector:
+    """RF-DETR Nano (ONNX) fine-tuned on VisDrone, run with ONNX Runtime.
+
+    Same `.detect(rgb_frame) -> [(label, confidence, bbox, raw_label)]` contract as
+    TensorRTDetector (PerceptionService reads the first three fields and keeps the fourth).
+    `infer()` returns the unrounded arrays the tracker and the evaluation scripts use.
+
+    - Runs in the existing daemon: Python 3.8, numpy, cv2, onnxruntime. No torch.
+    - Execution providers: TensorRT, then CUDA, then CPU, whichever this onnxruntime
+      build has (JetPack's onnxruntime-gpu wheels ship the TensorRT provider).
+    - Preprocessing follows rfdetr's own predict(): RGB in [0, 1], a plain bilinear resize
+      to the square model input with no letterbox and no antialias (the checkpoint was
+      trained with that resize), then ImageNet mean/std.
+    - Postprocessing follows rfdetr's PostProcess: sigmoid over the (queries x classes)
+      logits, the top 300 query/class pairs, boxes from normalised cx,cy,w,h to pixels.
+      DETR outputs need no NMS.
+    - Labels: VisDrone classes mapped onto the daemon's nouns (VISDRONE_TO_DAEMON).
+
+    The weights are not in this repo (they were trained on VisDrone, whose terms have not
+    been checked for redistribution). Put the ONNX file in drone/models with
+    `setup_models.py --rfdetr-onnx <path>`.
+    """
+
+    DEFAULT_MODEL_NAMES = ('rfdetr_nano_visdrone.onnx',)
+    MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+    def __init__(self, model_path: str = None, confidence_threshold: float = 0.5,
+                 class_names: Optional[list] = None, label_map: Optional[dict] = None,
+                 num_select: int = 300, providers: Optional[list] = None):
+        self.confidence_threshold = float(confidence_threshold)
+        self.class_names = list(class_names) if class_names else list(VISDRONE_CLASSES)
+        self.label_map = dict(VISDRONE_TO_DAEMON if label_map is None else label_map)
+        self.num_select = int(num_select)
+        self.model_path = model_path or self._find_model()
+        self.session = None
+        self._input_name = None
+        self._input_hw = (640, 640)
+        self._load(providers)
+
+    @classmethod
+    def _models_dir(cls) -> Path:
+        return COMMON_DIR / 'models' if (COMMON_DIR / 'models').exists() else DRONE_DIR / 'models'
+
+    def _find_model(self) -> str:
+        models_dir = self._models_dir()
+        for name in self.DEFAULT_MODEL_NAMES:
+            p = models_dir / name
+            if p.exists():
+                return str(p)
+        raise FileNotFoundError(
+            f"No RF-DETR model found in {models_dir}. "
+            "Run 'python setup_models.py --rfdetr-onnx <path/to/model.onnx>' to install one.")
+
+    def _load(self, providers: Optional[list]) -> None:
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            raise RuntimeError("ONNX Runtime not available. Install with: pip install onnxruntime-gpu")
+        if providers is None:
+            available = ort.get_available_providers()
+            providers = [p for p in ('TensorrtExecutionProvider', 'CUDAExecutionProvider',
+                                     'CPUExecutionProvider') if p in available]
+        self.session = ort.InferenceSession(self.model_path, providers=providers)
+        inp = self.session.get_inputs()[0]
+        self._input_name = inp.name
+        shape = inp.shape
+        if len(shape) == 4 and isinstance(shape[2], int) and isinstance(shape[3], int):
+            self._input_hw = (int(shape[2]), int(shape[3]))
+        print(f"Loaded RF-DETR ONNX: {self.model_path} "
+              f"(input {self._input_hw[1]}x{self._input_hw[0]}, using {self.session.get_providers()[0]})")
+
+    def preprocess(self, rgb_frame: np.ndarray) -> np.ndarray:
+        """(H, W, 3) uint8 RGB -> (1, 3, h, w) float32, normalised."""
+        import cv2
+        h, w = self._input_hw
+        img = rgb_frame.astype(np.float32) * (1.0 / 255.0)
+        img = cv2.resize(img, (w, h), interpolation=cv2.INTER_LINEAR)
+        img = (img - self.MEAN) / self.STD
+        return np.ascontiguousarray(img.transpose(2, 0, 1)[None])
+
+    def _split_outputs(self, outputs: list):
+        boxes = logits = None
+        for o in outputs:
+            if o.ndim == 3 and o.shape[-1] == 4 and boxes is None:
+                boxes = o
+            else:
+                logits = o
+        if boxes is None or logits is None:
+            raise RuntimeError(f"unexpected RF-DETR outputs: {[o.shape for o in outputs]}")
+        return boxes[0], logits[0]
+
+    def postprocess(self, boxes: np.ndarray, logits: np.ndarray, image_hw: tuple,
+                    threshold: Optional[float] = None):
+        """Raw (Q, 4) cxcywh-normalised boxes and (Q, C) logits -> (xyxy[N, 4] px, score[N], class[N]).
+
+        Rows are rfdetr's top-`num_select` query/class pairs, highest score first, then
+        those at or below `threshold` are dropped. Class ids outside the class list (the
+        extra logit an RF-DETR head carries) are dropped too.
+        """
+        thr = self.confidence_threshold if threshold is None else float(threshold)
+        num_classes = logits.shape[1]
+        prob = 1.0 / (1.0 + np.exp(-logits.astype(np.float32)))
+        flat = prob.reshape(-1)
+        k = min(self.num_select, flat.size)
+        # descending score, ties by ascending flat index (rfdetr's stable argsort)
+        order = np.argsort(-flat, kind='stable')[:k]
+        scores = flat[order]
+        q = order // num_classes
+        cls = order % num_classes
+        keep = (scores > thr) & (cls < len(self.class_names))
+        scores, q, cls = scores[keep], q[keep], cls[keep]
+        h, w = image_hw[:2]
+        b = boxes[q].astype(np.float32)
+        xyxy = np.stack([(b[:, 0] - 0.5 * b[:, 2]) * w, (b[:, 1] - 0.5 * b[:, 3]) * h,
+                         (b[:, 0] + 0.5 * b[:, 2]) * w, (b[:, 1] + 0.5 * b[:, 3]) * h], 1)
+        xyxy[:, [0, 2]] = np.clip(xyxy[:, [0, 2]], 0, w)
+        xyxy[:, [1, 3]] = np.clip(xyxy[:, [1, 3]], 0, h)
+        return xyxy.reshape(-1, 4), scores.astype(np.float32), cls.astype(np.int64)
+
+    def run_model(self, rgb_frame: np.ndarray):
+        """Raw model outputs (boxes (Q, 4), logits (Q, C)) for one frame."""
+        outputs = self.session.run(None, {self._input_name: self.preprocess(rgb_frame)})
+        return self._split_outputs(outputs)
+
+    def infer(self, rgb_frame: np.ndarray, threshold: Optional[float] = None):
+        """(xyxy[N, 4] float px, score[N], VisDrone class id[N]) above `threshold`."""
+        boxes, logits = self.run_model(rgb_frame)
+        return self.postprocess(boxes, logits, rgb_frame.shape, threshold)
+
+    def label_for(self, class_id: int) -> tuple:
+        """(daemon label, raw VisDrone label) for a class id."""
+        raw = self.class_names[int(class_id)]
+        return self.label_map.get(raw, raw), raw
+
+    def detect(self, rgb_frame: np.ndarray) -> list[tuple]:
+        xyxy, scores, cls = self.infer(rgb_frame)
+        out = []
+        for box, sc, c in zip(xyxy, scores, cls):
+            label, raw = self.label_for(c)
+            out.append((label, float(sc), tuple(int(round(v)) for v in box), raw))
+        return out
 
 
 # Default open-vocabulary target classes for outdoor/aerial survey use — a
@@ -536,6 +758,28 @@ class OpenVocabDetector:
         return detections
 
 
+def load_perception_config(path: Optional[Path] = None) -> dict:
+    """The `perception:` section of config.yaml (next to this file on an aircraft), or {}.
+
+    Keys (all optional; config.yaml.example documents them):
+      detector: auto | yolo | rfdetr | open_vocab   (auto = open-vocab, then YOLO: unchanged)
+      rfdetr: {model, confidence_threshold}
+      tracking: {enabled, track_high_thresh, track_low_thresh, new_track_thresh, ...}
+    """
+    path = Path(path) if path is not None else COMMON_DIR / 'config.yaml'
+    if not path.exists():
+        return {}
+    try:
+        import yaml
+        with open(path) as f:
+            cfg = yaml.safe_load(f) or {}
+    except Exception as e:
+        print(f"perception: could not read {path} ({e}); using defaults")
+        return {}
+    section = cfg.get('perception') or {}
+    return section if isinstance(section, dict) else {}
+
+
 class PerceptionService:
     """
     High-level perception service combining detection and distance estimation.
@@ -544,7 +788,8 @@ class PerceptionService:
     for the on-device reasoning LLM.
     """
     
-    def __init__(self, confidence_threshold: float = 0.5, prefer_open_vocab: bool = True):
+    def __init__(self, confidence_threshold: float = 0.5, prefer_open_vocab: bool = True,
+                 config: Optional[dict] = None):
         """
         Initialize perception service.
 
@@ -558,19 +803,53 @@ class PerceptionService:
                 leave True even where open-vocab hasn't been set up yet (e.g.
                 this dev machine — see OpenVocabDetector's STATUS docstring).
         """
+        self.config = load_perception_config() if config is None else dict(config)
         self.detector = None
         self.distance_estimator = DistanceEstimator()
-        self.confidence_threshold = confidence_threshold
+        self.confidence_threshold = float(self.config.get('confidence_threshold', confidence_threshold))
+        self.detector_kind = str(self.config.get('detector', 'auto') or 'auto').lower()
+        if self.detector_kind == 'open_vocab':
+            prefer_open_vocab = True
+        elif self.detector_kind != 'auto':
+            prefer_open_vocab = False
         self.prefer_open_vocab = prefer_open_vocab
         self._camera = None
         self._last_detections = []
         self._last_detection_time = 0
+        if self.detector_kind == 'rfdetr':
+            rf = self.config.get('rfdetr') or {}
+            if 'confidence_threshold' in rf:
+                self.confidence_threshold = float(rf['confidence_threshold'])
+        self.tracker = None
+        # The detector itself runs at this threshold. With tracking on it is lowered to
+        # the tracker's low-score floor: ByteTrack's second stage needs the weak boxes
+        # that keep an occluded object's track alive. detect() still returns only boxes
+        # at or above confidence_threshold, plus any box that is on a confirmed track.
+        self.detector_threshold = self.confidence_threshold
+        tracking = self.config.get('tracking') or {}
+        if tracking.get('enabled'):
+            from mot_tracker import BotSortTracker, TrackerConfig
+            self.tracker = BotSortTracker(TrackerConfig.from_dict(tracking))
+            self.detector_threshold = min(self.confidence_threshold,
+                                          self.tracker.cfg.track_low_thresh)
 
     def _get_detector(self):
         """Lazy-load detector — OpenVocabDetector first if preferred and
         available, else the fixed-class TensorRTDetector."""
         if self.detector is None:
-            if self.prefer_open_vocab:
+            if self.detector_kind == 'rfdetr':
+                rf = self.config.get('rfdetr') or {}
+                model = rf.get('model')
+                if model and not Path(model).is_absolute():
+                    model = str(COMMON_DIR / model)
+                try:
+                    self.detector = RfDetrDetector(
+                        model_path=model, confidence_threshold=self.detector_threshold)
+                except Exception as e:
+                    # Configured but not installed: say so and keep detecting with the
+                    # fixed-class YOLO rather than flying blind.
+                    print(f"RF-DETR detector unavailable ({e}), falling back to fixed-class detector")
+            if self.detector is None and self.prefer_open_vocab:
                 try:
                     self.detector = OpenVocabDetector()
                     print(f"Loaded open-vocabulary detector "
@@ -585,7 +864,7 @@ class PerceptionService:
             if self.detector is None:
                 try:
                     self.detector = TensorRTDetector(
-                        confidence_threshold=self.confidence_threshold
+                        confidence_threshold=self.detector_threshold
                     )
                 except FileNotFoundError as e:
                     print(f"Warning: {e}")
@@ -626,23 +905,31 @@ class PerceptionService:
             return []
         
         raw_detections = detector.detect(rgb_frame)
-        
+        track_ids = self._track(raw_detections, rgb_frame)
+
         detections = []
-        for label, confidence, bbox in raw_detections:
+        for i, r in enumerate(raw_detections):
+            label, confidence, bbox = r[0], r[1], r[2]
+            raw_label = r[3] if len(r) > 3 else None
             distance_m = self.distance_estimator.estimate(
                 label, bbox, rgb_frame.shape
             )
             direction_deg = self.distance_estimator.estimate_direction(
                 bbox, rgb_frame.shape[1]
             )
-            
+
             detections.append(Detection(
                 label=label,
                 confidence=confidence,
                 bbox=bbox,
                 distance_m=distance_m,
-                direction_deg=direction_deg
+                direction_deg=direction_deg,
+                track_id=track_ids[i],
+                raw_label=raw_label,
             ))
+        if self.tracker is not None:
+            detections = [d for d in detections
+                          if d.confidence >= self.confidence_threshold or d.track_id is not None]
         
         # Sort by distance
         detections.sort(key=lambda d: d.distance_m)
@@ -660,6 +947,26 @@ class PerceptionService:
 
         return detections
     
+    def _track(self, raw_detections: list, rgb_frame: np.ndarray) -> list:
+        """Track ids for `raw_detections` (None where a box is not on a confirmed track).
+
+        Labels are kept apart: the tracker associates class-agnostically, so its class ids
+        here are just indices into this frame's label list.
+        """
+        ids = [None] * len(raw_detections)
+        if self.tracker is None:
+            return ids
+        if raw_detections:
+            xyxy = np.array([r[2] for r in raw_detections], dtype=float).reshape(-1, 4)
+            scores = np.array([r[1] for r in raw_detections], dtype=float)
+        else:
+            xyxy, scores = np.zeros((0, 4)), np.zeros(0)
+        classes = np.zeros(len(scores), dtype=int)
+        for t in self.tracker.update(xyxy, scores, classes, rgb_frame):
+            if 0 <= t.det_index < len(ids):
+                ids[t.det_index] = int(t.track_id)
+        return ids
+
     def detect_from_camera(self) -> list[Detection]:
         """
         Capture frame from camera and run detection.

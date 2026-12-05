@@ -9,6 +9,7 @@ Usage:
   python setup_models.py --qwen3-vl-8b       # Qwen3-VL 8B for NX / AGX 32GB
   python setup_models.py --qwen3-vl-32b      # Qwen3-VL 30B for AGX 64GB
   python setup_models.py --setup-device --variant <nano|nx|agx32|agx64>
+  python setup_models.py --rfdetr-onnx /path/to/rfdetr_nano_visdrone.onnx   # local copy, not hosted
 
 All VLM outputs are written as vlm.gguf and vlm_mmproj.gguf in the current directory.
 """
@@ -136,24 +137,26 @@ def qwen3_vl_32b(models_dir: Path) -> None:
 # the same files. The repo keeps its pre-rename "astral" name.
 DRONE_MODELS_BASE_URL = "https://huggingface.co/astralhf/astral-drone-models/resolve/main"
 
-DOMAIN_DETECTOR_URL = f"{DRONE_MODELS_BASE_URL}/yolov8n_domain_v3.onnx"
+DOMAIN_DETECTOR_FILE = "yolov8n_domain_v3.onnx"
+DOMAIN_DETECTOR_URL = f"{DRONE_MODELS_BASE_URL}/{DOMAIN_DETECTOR_FILE}"
 POLICY_BASE_URL = DRONE_MODELS_BASE_URL
 DEPTH_URL = f"{DRONE_MODELS_BASE_URL}/depth_v1.onnx"
 VLM_DRONE_BASE_URL = DRONE_MODELS_BASE_URL
 
 
 def domain_detector(models_dir: Path) -> None:
-    """Coybot domain-trained YOLOv8n (9 classes: person, drone, vehicle, ...).
+    """Coybot domain-trained YOLOv8n v3 (9 classes: person, drone, vehicle, ...).
 
     Trained on 18 k sim frames (office/warehouse/hospital) plus public aerial sets.
     Hosted on the public Hugging Face model repo. Falls back to curl if requests
-    is unavailable.
+    is unavailable. Saved under its own name (it used to be saved as
+    yolov8n_domain_v1.onnx, so the v3 weights were reported as v1).
     """
-    out = models_dir / "yolov8n_domain_v1.onnx"
+    out = models_dir / DOMAIN_DETECTOR_FILE
     if out.exists():
-        print("yolov8n_domain_v1.onnx already exists, skipping.")
+        print(f"{DOMAIN_DETECTOR_FILE} already exists, skipping.")
         return
-    print("Downloading domain detector v1 ...")
+    print("Downloading domain detector v3 ...")
     try:
         import requests
         r = requests.get(DOMAIN_DETECTOR_URL, stream=True, timeout=60)
@@ -164,6 +167,34 @@ def domain_detector(models_dir: Path) -> None:
     except Exception:
         run(["curl", "-fL", DOMAIN_DETECTOR_URL, "-o", str(out)])
     print(f"Saved {out}")
+
+
+RFDETR_ONNX_FILE = "rfdetr_nano_visdrone.onnx"
+
+
+def install_local_onnx(src: Path, models_dir: Path, name: str = RFDETR_ONNX_FILE,
+                       force: bool = False) -> Path:
+    """Copy a locally held ONNX file into the models directory under `name`.
+
+    For weights that are not hosted anywhere public, such as the RF-DETR Nano fine-tuned
+    on VisDrone (VisDrone's terms have not been checked for redistributing models
+    trained on it). perception.RfDetrDetector looks for `name` in the models directory.
+    Refuses a file that is not an ONNX protobuf-looking file or is empty.
+    """
+    src = Path(src).expanduser().resolve()
+    if not src.is_file() or src.stat().st_size == 0:
+        raise FileNotFoundError(f"no ONNX file at {src}")
+    if src.suffix.lower() != ".onnx":
+        raise ValueError(f"{src} is not an .onnx file")
+    out = models_dir / name
+    if out.exists() and not force:
+        print(f"{name} already exists, skipping (use --force to replace).")
+        return out
+    tmp = out.with_suffix(".onnx.part")
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, out)
+    print(f"Installed {src} -> {out} ({out.stat().st_size // (1 << 20)} MB)")
+    return out
 
 
 def vlm_drone(models_dir: Path) -> None:
@@ -352,7 +383,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Setup AI models for drone mission autonomy")
     parser.add_argument("--yolo-only", action="store_true", help="Download YOLOv8n and export to ONNX")
     parser.add_argument("--yolox", action="store_true", help="Download YOLOv8x and export to ONNX (AGX)")
-    parser.add_argument("--domain-detector", action="store_true", help="Download coybot domain detector v1 (drone/vehicle/person ONNX)")
+    parser.add_argument("--domain-detector", action="store_true", help="Download coybot domain detector v3 (drone/vehicle/person ONNX)")
+    parser.add_argument("--rfdetr-onnx", type=str, metavar="PATH",
+                        help=f"Copy a local RF-DETR ONNX (VisDrone fine-tune; not hosted) to {RFDETR_ONNX_FILE}")
+    parser.add_argument("--force", action="store_true", help="With --rfdetr-onnx: replace an existing file")
     parser.add_argument("--vlm-drone", action="store_true", help="Download drone-action VLM v1 (Qwen2.5-VL-3B LoRA Q4_K_M GGUF, ~1.8+1.2 GB)")
     parser.add_argument("--reactive-policy", action="store_true", help="Download reactive policy MLP v1 (12-dim state → velocity cmd ONNX)")
     parser.add_argument("--nav-policies", type=str, nargs="*", metavar="VEHICLE",
@@ -376,6 +410,8 @@ def main() -> None:
         yolox(models_dir)
     if args.domain_detector:
         domain_detector(models_dir)
+    if args.rfdetr_onnx:
+        install_local_onnx(Path(args.rfdetr_onnx), models_dir, force=args.force)
     if args.vlm_drone:
         vlm_drone(models_dir)
     if args.reactive_policy:
@@ -399,6 +435,7 @@ def main() -> None:
             args.yolo_only,
             args.yolox,
             args.domain_detector,
+            args.rfdetr_onnx,
             args.vlm_drone,
             args.reactive_policy,
             args.nav_policies is not None,
