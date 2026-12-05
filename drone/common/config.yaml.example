@@ -114,3 +114,39 @@ autonomy_fallback:
   mission_file: fallback_mission.yaml
   control_hz: 10
   max_duration_s: 900           # then RTL, whatever the mission says
+
+# Onboard perception (perception.py). Everything here is OFF / unchanged by default.
+# drone/sim/results/detect_track/RESULTS.md has the numbers behind these choices.
+perception:
+  detector: auto                # auto = today's order (open-vocab YOLO-World, then YOLOv8n)
+                                # rfdetr = RF-DETR Nano fine-tuned on VisDrone (ONNX, runs
+                                #   in this daemon with onnxruntime; TensorRT provider if
+                                #   the onnxruntime build has it). Install the file with
+                                #   setup_models.py --rfdetr-onnx <path>; it is not hosted.
+                                #   Falls back to YOLOv8n if the file is missing.
+  rfdetr:
+    model: models/rfdetr_nano_visdrone.onnx
+    confidence_threshold: 0.5   # boxes the daemon reports (tracked boxes are kept below it)
+  # Multi-object tracking (mot_tracker.py, BoT-SORT style): adds track_id to detections,
+  # and follow keeps its lock by track_id. Thresholds below were tuned for RF-DETR's scores
+  # on 3 VisDrone-MOT sequences; YOLO scores are calibrated differently.
+  tracking:
+    enabled: false
+    track_high_thresh: 0.5
+    track_low_thresh: 0.2
+    new_track_thresh: 0.7
+    track_buffer: 30            # frames a lost track is kept
+    cmc: sparse_flow            # camera-motion compensation; "none" to skip (saves CPU)
+
+# Follow-me single-object tracker (EdgeTAM sidecar, follow_sot_server.py). OFF by default.
+# The sidecar is a separate process in its own Python >= 3.10 + torch environment, so on an
+# aircraft it needs JetPack 6 (JetPack 5 is Python 3.8). Start it before enabling this:
+#   python3.10 follow_sot_server.py --edgetam-dir ~/EdgeTAM --port 5799
+follow:
+  sot_sidecar:
+    enabled: false
+    port: 5799                  # localhost UDP; frames go through shared memory
+    timeout_s: 1.0              # per update; no answer = fall back to the detector
+    init_timeout_s: 10.0
+    min_score: 0.5              # sidecar visibility score below this counts as a miss
+    reinit_after: 5             # misses in a row before handing back to the detector

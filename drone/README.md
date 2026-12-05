@@ -306,6 +306,19 @@ frame.left_mono    # IR image
 Depth is always enabled for such a device regardless of `enable_depth`, since
 it is the only image that hardware produces.
 
+## Detection, tracking and follow-me options (off by default)
+
+- `perception.detector: rfdetr` selects RF-DETR Nano fine-tuned on VisDrone. Its ONNX runs
+  in the daemon with onnxruntime (Python 3.8, no torch). Install the file with
+  `python setup_models.py --rfdetr-onnx <path>`; it is not hosted anywhere.
+- `perception.tracking.enabled: true` runs `mot_tracker.py` (BoT-SORT style) and gives every
+  detection a `track_id`; follow keeps its lock by that id.
+- `follow.sot_sidecar.enabled: true` uses the EdgeTAM follow-me sidecar
+  (`follow_sot_server.py`). **EdgeTAM needs Python >= 3.10 and a recent torch**, so on an
+  aircraft it needs JetPack 6 (JetPack 5 ships Python 3.8). The daemon side is Python 3.8.
+
+Numbers and pass bars: `drone/sim/results/detect_track/RESULTS.md`.
+
 ## Testing
 
 ```bash
