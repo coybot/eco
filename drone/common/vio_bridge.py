@@ -450,6 +450,7 @@ class VioBridge:
         self._ever_sent = False
         self._link_mavlink1_warned = False
         self._anchor = None                            # (yaw_rad, R, offset) or None
+        self._health_listeners = []
         self.stats = {'received': 0, 'sent': 0, 'dropped_out_of_order': 0, 'dropped_invalid': 0,
                       'dropped_unhealthy': 0, 'resets': 0, 'send_errors': 0, 'health_changes': 0}
         self._send_times = []
@@ -672,11 +673,19 @@ class VioBridge:
         if not ok and self._ever_sent and self.fallback_source_set:
             threading.Thread(target=self.select_source_set, args=(self.fallback_source_set,),
                              daemon=True).start()
-        if self._on_health_change is not None:
+        for fn in [self._on_health_change] + list(self._health_listeners):
+            if fn is None:
+                continue
             try:
-                self._on_health_change(ok, reason)
+                fn(ok, reason)
             except Exception as e:
-                self._log(f"on_health_change raised {e!r}")
+                self._log(f"health listener raised {e!r}")
+
+    def add_health_listener(self, fn: Callable[[bool, str], None]):
+        """fn(healthy, reason) on every health change, on the bridge's own
+        thread, the moment the watchdog decides (vio_handover uses it to drop
+        the VIO as the EKF source without waiting for its own tick)."""
+        self._health_listeners.append(fn)
 
     def _send(self, s: _Converted, reset_counter: int) -> bool:
         sender = self._sender or drone_sdk_sender()

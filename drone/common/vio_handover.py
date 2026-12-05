@@ -151,7 +151,15 @@ class DroneSdkFc:
         return (lp.x, lp.y, lp.z), (lp.vx, lp.vy, lp.vz), att.yaw
 
     def set_source_set(self, n: int) -> bool:
+        """MAV_CMD_SET_EKF_SOURCE_SET, waiting for the FC's ACK. True if accepted."""
         return bool(self.sdk._set_ekf_source_set(n))
+
+    def send_source_set(self, n: int):
+        """The same command, sent at once and not acknowledged: it does not wait
+        for drone_sdk's receive lock, which a take-off or landing call can hold
+        for seconds. For dropping the VIO the moment it goes unhealthy."""
+        vb.drone_sdk_sender()(lambda m: m.mav.command_long_send(
+            m.target_system, m.target_component, vb.MAV_CMD_SET_EKF_SOURCE_SET, 0, n, 0, 0, 0, 0, 0, 0))
 
 
 def yaw_of(r_nb) -> float:
@@ -190,6 +198,25 @@ class VioHandover:
         self._thread = None
         self._stop = threading.Event()
         self.switches = {'to_vio': 0, 'to_fallback': 0, 'refused': 0, 'restarts': 0}
+        if hasattr(bridge, 'add_health_listener'):
+            bridge.add_health_listener(self._on_bridge_health)
+
+    def _on_bridge_health(self, ok: bool, reason: str):
+        """The bridge's thread, the moment its watchdog trips. Must not wait
+        for self._lock: the tick may be blocked reading the MAVLink link."""
+        if ok or self.state != VIO:
+            return
+        self.state = FALLBACK
+        self.switches['to_fallback'] += 1
+        self._healthy_since = self._speed_ok_since = None
+        self._last_cmd_t = self._clock()
+        self.on_set = 0                  # sent, not acknowledged: the tick confirms it with an ACK
+        try:
+            self.fc.send_source_set(self.cfg.fallback_set)
+            self._event(f"source set {self.cfg.fallback_set} sent", why=f"VIO unhealthy: {reason}",
+                        camera_height_m=None if self.camera_height_m is None else round(self.camera_height_m, 2))
+        except Exception as e:
+            self._event(f"source set {self.cfg.fallback_set} send failed", error=repr(e))
 
     # -- helpers ---------------------------------------------------------------
     def _event(self, what, **detail):
@@ -303,6 +330,8 @@ class VioHandover:
                                       f"speed agrees within {diff:.2f} m/s"):
             self.state = VIO
             self.switches['to_vio'] += 1
+            if not self.bridge.healthy:      # went unhealthy while the command was in flight
+                self._to_fallback(f"VIO unhealthy: {self.bridge.health()['reason']}", restart_next=False)
         return self.state
 
     def _request_restart(self, now, h):

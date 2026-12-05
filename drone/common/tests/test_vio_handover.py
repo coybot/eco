@@ -45,6 +45,9 @@ class FakeFc:
         self.sets.append(n)
         return not self.refuse
 
+    def send_source_set(self, n):          # no ACK, no link lock
+        self.sets.append(n)
+
 
 class FakeBridge:
     def __init__(self):
@@ -53,6 +56,15 @@ class FakeBridge:
                                  vel=(0.0, 0.0, 0.0), rates=None, pose_cov=None, twist_cov=None,
                                  quality=90, arrived=0.0)
         self.anchors = []
+        self.listeners = []
+
+    def add_health_listener(self, fn):
+        self.listeners.append(fn)
+
+    def trip(self, reason='position jumped 0.6 m without a reset'):
+        self.healthy = False
+        for fn in self.listeners:
+            fn(False, reason)
 
     def health(self):
         return {'reason': 'ok' if self.healthy else 'stalled'}
@@ -293,3 +305,25 @@ def test_config_starts_the_handover_and_refuses_conflicts():
     with pytest.raises(ValueError):
         vb.start_from_config({'enabled': True, 'udp_port': 0, 'fallback_source_set': 2,
                               'handover': {'enabled': True}}, sender=lambda fn: None, log=lambda s: None)
+
+
+def test_health_loss_drops_the_vio_on_the_bridge_thread_without_a_tick():
+    # the tick can be stuck behind drone_sdk's link lock (a landing call holds it):
+    # in SITL a 0.3 s health loss on descent went unanswered that way
+    r = Rig()
+    r.climb_to_vio()
+    n = len(r.fc.sets)
+    r.bridge.trip()                                  # no r.tick()
+    assert r.h.state == vh.FALLBACK and r.fc.sets[n:] == [1]
+    assert r.h.events[-1][1] == 'source set 1 sent'
+    r.bridge.healthy = True
+    r.tick(25)                                       # > 1 s: confirmed with an ACKed command
+    assert r.h.on_set == 1 and r.fc.sets[-1] == 1
+
+
+def test_health_loss_while_not_on_the_vio_sends_nothing():
+    r = Rig()
+    r.tick()
+    n = len(r.fc.sets)
+    r.bridge.trip()
+    assert r.fc.sets[n:] == [] and r.h.state == vh.FALLBACK
