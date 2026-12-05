@@ -63,7 +63,7 @@ Gains come from `python/nf_params.py`. They are chosen on a *training* wind befo
 | NF ≤ 1.05 × stock at 0 m/s | 0.084 / 0.299 m = **0.28** | **PASS** |
 | `cargo test` | 10/10 pass | **PASS** |
 | Rust vs Python reference, ≤ 1e-5 relative | worst 1.8e-7 over 24 recorded evaluation flights × 2 modes, plus a synthetic sequence | **PASS** |
-| Build for `thumbv7em-none-eabihf` | target not installed | **NOT RUN** (needs the user's OK) |
+| Build for `thumbv7em-none-eabihf` | rustc 1.97.0 staticlib builds; CubeOrange `arducopter.apj`/`.bin` build and link with GCC 14.2.1 | **PASS** (build only; never flashed) |
 
 ### Tracking error, figure-8, mean over 3 seeds (± std)
 
@@ -185,11 +185,44 @@ At a lower q, the slow-gain result above suggests the basis would be worth havin
   - Cortex-M7 at 480 MHz: projected, not measured, at about 15-30 µs per step. At 50 Hz that is under 0.2 % of
     the CPU.
 
+### Cube Orange build (2026-12-04)
+
+ArduCopter 4.7.1 (dbe79216), board `CubeOrange`, Arm GNU Toolchain 14.2.rel1 (GCC 14.2.1), `waf -j8`.
+The Rust library was built on the Mac (`thumbv7em-none-eabihf`, `-C target-cpu=cortex-m7`, release, LTO) and
+passed to the build machine with `NFLY_PREBUILT_LIB`. Rust is not installed on that machine. The stock build
+is the same checkout configured without the library, so `AP_NEURALFLY_ENABLED` is 0.
+
+| | Stock 4.7.1 | Neural-Fly | Delta |
+|---|---|---|---|
+| Flash used (text + data), B | 1,629,700 | 1,663,896 | +34,196 (+2.1 %) |
+| Flash free, B | 336,380 | 302,180 | |
+| `.data`, B | 4,620 | 4,620 | 0 |
+| `.bss` (static RAM), B | 136,624 | 136,852 | +228 |
+| `arducopter.apj`, B | 1,475,681 | 1,515,505 | |
+
+- Rust crate sections in the final image: about 4.7 kB `.text`, 27.2 kB `.rodata` (the weights), no
+  `.data` or `.bss`. `NfState` (104 B) lives inside `AC_NeuralFly` in the `copter` object.
+- The +228 B of `.bss` is the `AC_NeuralFly` member of `copter`.
+- The C++ side (`AC_NeuralFly`, the Copter task and the `AC_PosControl` hook) adds about 2.1 kB of code.
+- Both builds print the same linker warning: a LOAD segment with RWX permissions. It is stock behaviour.
+- `NFLY_ENABLE` defaults to 0: `AP_GROUPINFO("ENABLE", 1, AC_NeuralFly, _enable, 0)` in patch 0001.
+
+**Two link problems, both fixed:**
+
+1. **Link order.** waf put `-lneuralfly` (from `STLIB`) before `-lArduCopter_libs`. GNU ld then left every
+   `nf_*` reference undefined. Patch 0004 now appends the library to `LDFLAGS`, which come last. The Mac SITL
+   linker does not care about the order, so SITL never showed this.
+2. **compiler-builtins displaced newlib.** The first Cube link succeeded at +49,004 B. A symbol diff against
+   stock showed newlib's `sinf`, `cosf`, `powf`, `fmod`, `__kernel_rem_pio2` and `__aeabi_dmul` gone
+   (-17.8 kB). Rust's compiler-builtins versions had replaced them (+30.9 kB). The raw `libneuralfly.a`
+   exports about 1,350 global symbols, and it comes before newlib on the link line. That firmware would have
+   run Rust's libm everywhere, even with `NFLY_ENABLE 0`. `build_ardupilot.sh` now pre-links the archive and
+   keeps only `nf_*` global. After the fix, the symbol diff against stock shows only Neural-Fly code, plus
+   one local `__aeabi_memclr4` (174 B) used by the Rust code.
+
 ### Not done or not verified
 
-- **The Cube Orange build was not run.** The Rust target `thumbv7em-none-eabihf` is not installed, and
-  `arm-none-eabi-gcc` is absent. The ChibiOS link of a Rust static library is therefore untested. Watch for
-  duplicate compiler-builtins symbols and for `--gc-sections` behaviour.
+- **The Cube Orange firmware was built, not flashed or run.** No on-target timing, no HIL, no flight.
 - **No real-aircraft data.** The basis has learned only SITL's drag model, and real flight logs are needed. The
   gains were tuned on a noise-free-ish simulated IMU.
 - **The paper's tracking-error term is not implemented.** Neither is the adversarial term.

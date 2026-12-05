@@ -52,7 +52,7 @@ throttle_out / hover · g ─┤ residual acceleration r (m/s², NED), averaged 
 | `python/sitl_fly.py`, `campaign.py` | SITL flights (figure-8 / random waypoints in wind), data collection, tuning, evaluation, report. |
 | `python/logs_to_npz.py` | Dataflash `NFI`/`NFO` messages → npz. |
 | `ardupilot-patches/` | `0001`–`0004` against dbe79216: the AC_NeuralFly library, the AC_PosControl hook, Copter params and loop hook, waf linking. `mac-build-only/` holds a separate Xcode 27 link fix. It is not part of the feature. |
-| `scripts/build_ardupilot.sh` | Clones ArduPilot at dbe79216 and applies the patches. Builds the Rust library and SITL. Builds CubeOrange if the target exists. |
+| `scripts/build_ardupilot.sh` | Clones ArduPilot at dbe79216 and applies the patches. Builds the Rust library (or takes a prebuilt one) and the firmware: `sitl`, `CubeOrange`, `all`, or `<board>-stock`. |
 | `sitl/neuralfly_sitl.parm` | SITL settings for the runs. |
 | `RESULTS.md` | Protocol and measured results. |
 
@@ -86,10 +86,21 @@ just train && just export && just build-ardupilot
 just tune && just eval && just report
 ```
 
-Cube Orange:
+Cube Orange (built and linked 2026-12-04; never flashed):
 
-- Run `just build-ardupilot CubeOrange`.
-- It needs `rustup target add thumbv7em-none-eabihf` and `arm-none-eabi-gcc`. Neither is installed on the
-  development Mac, so this build is untested.
+- Run `just build-ardupilot CubeOrange`. Add `CubeOrange-stock` to build the same checkout without the
+  library, into `build-stock/`. That build is stock 4.7.1 and gives the size baseline.
+- It needs the Rust target `thumbv7em-none-eabihf` and `arm-none-eabi-gcc`. Arm GNU Toolchain 14.2.rel1
+  (GCC 14.2.1) works.
 - The script builds the crate with `-C target-cpu=cortex-m7`.
+- A build machine without Rust uses `NFLY_PREBUILT_LIB=<path to libneuralfly.a>`; cargo is then not run.
+  Build that library on another machine:
+  `RUSTFLAGS="-C target-cpu=cortex-m7" cargo build --release --lib --target thumbv7em-none-eabihf`.
+- `ARM_GCC_DIR=<toolchain root>` puts that toolchain first on PATH. `NFLY_JOBS=<n>` caps `waf -j`.
+- The script pre-links the Rust archive with `arm-none-eabi-ld -r`, then makes every symbol except `nf_*`
+  local (`objcopy --keep-global-symbol`). The raw archive exports about 1,350 compiler-builtins symbols:
+  libm, `memcmp`, `strlen` and `__aeabi_*`. Linked raw, they replace newlib's versions in the whole
+  firmware. See RESULTS.md.
+- The waf glue (patch 0004) passes the library in `LDFLAGS`, not `STLIB`. GNU ld must see it after the
+  vehicle's static libraries, or the `nf_*` references stay undefined.
 - The crate needs no `libm` and does not allocate.
