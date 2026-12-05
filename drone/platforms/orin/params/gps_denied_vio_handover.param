@@ -1,7 +1,10 @@
 # VIO near-ground handover - quadcopter, ArduCopter 4.7.1.
 #
-# Apply AFTER gps_denied_extnav.param, INSTEAD of gps_denied_flow_fallback.param.
-# Reboot the FC after applying (FLOW_TYPE is read at boot).
+# Apply order: gps_denied_extnav.param, ark_flow_dronecan.param, THIS FILE. Use it
+# INSTEAD of gps_denied_flow_fallback.param. Reboot the FC after applying.
+# This file sets the EKF source sets only. The flow sensor and rangefinder that
+# set 1 uses (the ARK Flow on CAN1: FLOW_TYPE 6, RNGFND1_TYPE 24) are in
+# ark_flow_dronecan.param; procedure in ../FLOW_SENSOR.md.
 #
 # The down-looking D435i VIO (cuVSLAM) is not usable near the ground: a track that
 # starts with the camera closer than about 0.6 m stays mis-scaled after the climb
@@ -56,14 +59,8 @@ EK3_SRC3_YAW 0
 # (FuseAllVelocities) stays off.
 EK3_SRC_OPTIONS 2
 
-# FLOW_TYPE: 5 = MAVLink OPTICAL_FLOW, 10 = SITL [FLOW :30].
-# REVIEW BEFORE APPLYING: the quadcopter has no optical flow sensor today. Fit one
-# and set its own type, or this file gives set 1 no horizontal source: take-off and
-# landing would then be ALT_HOLD-grade (no position hold) below the handover height.
-FLOW_TYPE 5
-
-# Not set here, check by hand:
-# * A downward rangefinder (RNGFNDn_ORIENT 25) must work: flow needs it, and the
-#   companion's camera height comes from it (DISTANCE_SENSOR). The quadcopter has two.
-# * FLOW_FXSCALER / FLOW_FYSCALER / FLOW_ORIENT_YAW / FLOW_POS_* and EK3_FLOW_DELAY are
-#   per-sensor: follow the flow-sensor setup page after fitting one.
+# Not set here: FLOW_* and RNGFND1_* (ark_flow_dronecan.param). Without a working
+# flow sensor set 1 has no horizontal source: take-off and landing would then be
+# ALT_HOLD-grade (no position hold) below the handover height. The companion's
+# camera height comes from RNGFND1 (DISTANCE_SENSOR id 0, config.yaml
+# vio.handover.rangefinder_id).

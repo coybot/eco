@@ -1,9 +1,10 @@
 # Optical-flow fallback for GPS-denied flight - quadcopter, ArduCopter 4.7.1.
 #
-# Apply AFTER gps_denied_extnav.param (this file only adds source set 2 and the
-# flow sensor). Source set 1 = VIO (ExternalNav); source set 2 = optical flow for
-# horizontal velocity + barometer for height, with the downward rangefinder the EKF
-# needs to scale flow. Reboot the FC after applying (FLOW_TYPE is read at boot).
+# Apply order: gps_denied_extnav.param, ark_flow_dronecan.param (the flow sensor and
+# rangefinder), THIS FILE (source set 2 only). Source set 1 = VIO (ExternalNav);
+# source set 2 = optical flow for horizontal velocity + barometer for height, with
+# the downward rangefinder the EKF needs to scale flow. Reboot the FC after applying.
+# For take-off and landing on flow, use gps_denied_vio_handover.param instead.
 #
 # Switching between the sets, any of:
 #   * an RC switch: RCx_OPTION 90 "EKF Source Set" - low = set 1, middle = set 2,
@@ -21,13 +22,10 @@
 # exactly this: SRC1 ExternalNav, SRC2 POSXY 0 / VELXY 5).
 # Comments must start a line (AP_Param::parse_param_line).
 
-# FLOW_TYPE: 0:None, 1:PX4Flow, 2:Pixart, 3:Bebop, 4:CXOF, 5:MAVLink, 6:DroneCAN,
-# 7:MSP, 8:UPFLOW, 10:SITL [FLOW :30]. REVIEW BEFORE APPLYING: the quadcopter has no
-# dedicated flow sensor today. 5 = MAVLink OPTICAL_FLOW from the companion (e.g.
-# computed from the downward D430's IR stream - NOT implemented in this repo yet).
-# If you fit a sensor, use its type instead. With no flow data, set 2 has no
-# horizontal source and switching to it gives ALT_HOLD-grade flight only.
-FLOW_TYPE 5
+# FLOW_TYPE and the rangefinder: not set here. The quadcopter's flow sensor is the
+# ARK Flow on CAN1; apply ark_flow_dronecan.param (FLOW_TYPE 6, RNGFND1_TYPE 24)
+# before this file. With no flow data, set 2 has no horizontal source and switching
+# to it gives ALT_HOLD-grade flight only.
 
 # EK3_SRC2_POSXY: 0 = None - flow gives velocity only, no position [SRC :66, WIKI-SRC]
 EK3_SRC2_POSXY 0
