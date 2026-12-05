@@ -339,6 +339,9 @@ def test_config_starts_the_handover_and_refuses_conflicts():
     with pytest.raises(ValueError):
         vb.start_from_config({'enabled': True, 'udp_port': 0, 'fallback_source_set': 2,
                               'handover': {'enabled': True}}, sender=lambda fn: None, log=lambda s: None)
+    with pytest.raises(ValueError):
+        vb.start_from_config({'enabled': True, 'udp_port': 0, 'fallback': {'enabled': True},
+                              'handover': {'enabled': True}}, sender=lambda fn: None, log=lambda s: None)
 
 
 def test_health_loss_drops_the_vio_on_the_bridge_thread_without_a_tick():
@@ -418,3 +421,128 @@ def test_land_mode_rule_can_be_turned_off_and_unknown_mode_is_ignored():
     r2.fc.fc_mode = None                          # no fresh heartbeat
     r2.tick(5)
     assert r2.h.state == vh.VIO
+
+
+# -- VIO first, flow as the fallback (VioFallback) ---------------------------------
+class FallbackRig:
+    def __init__(self, **cfg):
+        self.clock, self.fc, self.bridge = Clock(), FakeFc(), FakeBridge()
+        self.epoch = 3
+        self.f = vh.VioFallback(self.bridge, vh.FallbackConfig(enabled=True, **cfg), fc=self.fc,
+                                sidecar_epoch=lambda: self.epoch, clock=self.clock, log=lambda s: None)
+
+    def tick(self, n=1, dt=0.05):
+        for _ in range(n):
+            self.clock.t += dt
+            self.f.step()
+        return self.f.state
+
+    def drop(self):
+        self.bridge.trip('stalled: no sample for 0.27 s')   # the bridge's thread, no tick
+        assert self.f.state == vh.FALLBACK and self.fc.sets[-1] == 2
+
+
+def test_fallback_starts_on_the_vio_without_commands_or_anchor():
+    r = FallbackRig()
+    r.tick(5)
+    assert r.f.state == vh.VIO and r.fc.sets == [] and r.bridge.anchors == []
+
+
+def test_fallback_drops_to_flow_at_once_and_confirms_with_an_ack():
+    r = FallbackRig()
+    r.tick()
+    r.drop()
+    r.tick()
+    assert r.fc.sets == [2, 2] and r.f.on_set == 2
+
+
+def test_fallback_return_with_the_tracker_surviving_keeps_the_boot_world():
+    r = FallbackRig()
+    r.tick()
+    r.drop()
+    r.tick(10)
+    assert r.f.state == vh.FALLBACK               # still unhealthy
+    r.bridge.healthy = True
+    r.tick(30)                                    # 1.5 s < settle_s
+    assert r.f.state == vh.FALLBACK
+    r.tick(20)
+    assert r.f.state == vh.VIO and r.fc.sets[-1] == 1
+    assert r.bridge.anchors == []                 # the EKF takes the VIO's position
+    assert any(e[1] == 'anchor kept' and e[2]['sidecar_reset_counter'] == 3 for e in r.f.events)
+
+
+def test_fallback_return_after_a_tracker_reset_anchors_onto_the_ekf():
+    r = FallbackRig()
+    r.tick()
+    r.drop()
+    r.epoch += 1                                  # a new world
+    r.fc.ekf_state = ((5.0, -2.0, -3.0), (0.0, 0.0, 0.0), math.radians(30.0))
+    r.bridge.healthy = True
+    r.tick(50)
+    assert r.f.state == vh.VIO and len(r.bridge.anchors) == 1
+    yaw, off = r.bridge.anchors[0]
+    assert yaw == pytest.approx(math.radians(30.0)) and off == pytest.approx((5.0, -2.0, -3.0))
+    # a second dropout in the same new world keeps that anchor
+    r.drop()
+    r.bridge.healthy = True
+    r.tick(50)
+    assert r.f.state == vh.VIO and len(r.bridge.anchors) == 1
+
+
+def test_fallback_without_a_reset_counter_always_anchors():
+    r = FallbackRig()
+    r.epoch = None
+    r.tick()
+    r.drop()
+    r.bridge.healthy = True
+    r.tick(50)
+    assert r.f.state == vh.VIO and len(r.bridge.anchors) == 1
+
+
+def test_fallback_speed_disagreement_blocks_the_return():
+    r = FallbackRig()
+    r.tick()
+    r.drop()
+    r.bridge.healthy = True
+    r.fc.ekf_state = ((0.0, 0.0, 0.0), (2.0, 0.0, 0.0), 0.0)
+    r.tick(100)
+    assert r.f.state == vh.FALLBACK and r.fc.sets[-1] == 2
+
+
+def test_fallback_manual_return_waits_with_the_anchor_set():
+    r = FallbackRig(auto_return=False)
+    r.tick()
+    r.drop()
+    r.epoch += 1
+    r.bridge.healthy = True
+    r.tick(50)
+    assert r.f.state == vh.READY and r.fc.sets[-1] == 2 and len(r.bridge.anchors) == 1
+    r.bridge.trip()                               # lost again before the operator returned
+    assert r.f.state == vh.FALLBACK
+
+
+def test_fallback_refused_fallback_is_retried_every_second():
+    r = FallbackRig()
+    r.tick()
+    r.fc.refuse = True
+    r.drop()
+    r.tick()                                      # confirm: refused
+    n = len(r.fc.sets)
+    r.tick(10)                                    # 0.5 s
+    assert len(r.fc.sets) == n
+    r.tick(12)
+    assert len(r.fc.sets) == n + 1
+
+
+def test_fallback_config_and_runtime():
+    with pytest.raises(ValueError):
+        vh.FallbackConfig.from_dict({'fallback_set': 1})          # same as vio_set
+    with pytest.raises(ValueError):
+        vh.FallbackConfig.from_dict({'fallbak_set': 2})
+    rt = vb.start_from_config({'enabled': True, 'udp_port': 0, 'fallback_source_set': 2},
+                              sender=lambda fn: None, log=lambda s: None, handover_fc=FakeFc())
+    try:
+        assert isinstance(rt.handover, vh.VioFallback) and rt.handover.cfg.fallback_set == 2
+        assert rt.bridge.fallback_source_set is None              # the controller switches, not the bridge
+    finally:
+        rt.stop()

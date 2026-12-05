@@ -147,8 +147,18 @@ vio:
     max_pos_std_m: 1.0          # sqrt(trace) of the position covariance
     jump_m: 0.5                 # off its velocity prediction without a reset flag
     recover_samples: 5          # good poses in a row before streaming again
-  # fallback_source_set: 2      # ask the FC for EKF source set 2 when VIO is lost
-  #                             # (not with handover, which switches sets itself)
+  # VIO from take-off, optical flow as the fallback (platforms/orin/params/
+  # gps_denied_flow_fallback.param, EK3_SRC_OPTIONS 0). The companion selects set 2
+  # when the VIO is lost, sets the VIO's anchor while on flow, then selects set 1.
+  # Not with handover. `fallback_source_set: 2` alone is short for enabled + set 2.
+  fallback:
+    enabled: false
+    fallback_set: 2
+    vio_set: 1
+    settle_s: 2.0               # healthy this long before the return
+    max_speed_diff_mps: 0.5     # VIO and EKF horizontal speeds agree within this
+    keep_anchor: true           # tracker survived (same reset counter): keep its world
+    auto_return: true           # false: set the anchor, then wait for the RC switch
   # Near-ground handover (vio_handover.py). The VIO is not usable near the ground,
   # so the FC takes off and lands on EKF source set 1 (optical flow) and uses
   # the VIO (set 2) only while the camera is clear of the ground. Needs the FC

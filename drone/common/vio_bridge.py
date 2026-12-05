@@ -402,7 +402,9 @@ class VioBridge:
         bumps reset_counter.
     fallback_source_set: if set (2 or 3), ask the FC to switch EKF source set
         (MAV_CMD_SET_EKF_SOURCE_SET) when the odometry is lost. Never switches
-        back on its own - call select_source_set(1) once you trust it again.
+        back and sets no anchor. The daemon does not use it: config.yaml's
+        vio.fallback runs vio_handover.VioFallback, which also owns the anchor
+        for the switch back (EK3_SRC_OPTIONS 0).
     """
 
     def __init__(self, convention: Optional[FrameConvention] = None, rate_hz: float = 30.0,
@@ -1382,12 +1384,25 @@ def start_from_config(cfg: Optional[dict], sender: Optional[Callable] = None,
             from . import vio_handover
         if source_kind != 'udp':
             raise ValueError("vio.handover needs vio.source udp (it restarts the sidecar's tracker)")
-        if cfg.get('fallback_source_set'):
-            raise ValueError("vio.handover switches source sets itself: leave vio.fallback_source_set unset")
         hc = vio_handover.HandoverConfig.from_dict(hcfg)
+    # VIO first, flow as the fallback: vio_handover.VioFallback switches the sets
+    # and owns the anchor (gps_denied_flow_fallback.param, EK3_SRC_OPTIONS 0).
+    # `fallback_source_set: N` alone is short for `fallback: {enabled: true, fallback_set: N}`.
+    fcfg = dict(cfg.get('fallback') or {})
+    if cfg.get('fallback_source_set'):
+        fcfg.setdefault('enabled', True)
+        fcfg.setdefault('fallback_set', int(cfg['fallback_source_set']))
+    fc_cfg = None
+    if fcfg.get('enabled', False):
+        if hc is not None:
+            raise ValueError("vio.handover and vio.fallback are two ways to use flow: enable one")
+        try:
+            import vio_handover
+        except ImportError:
+            from . import vio_handover
+        fc_cfg = vio_handover.FallbackConfig.from_dict(fcfg)
     bridge = VioBridge(convention, rate_hz=float(cfg.get('rate_hz', 30.0)),
-                       message=cfg.get('message', 'odometry'), sender=sender,
-                       fallback_source_set=cfg.get('fallback_source_set'), log=log, **wd)
+                       message=cfg.get('message', 'odometry'), sender=sender, log=log, **wd)
     if source_kind == 'udp':
         source = UdpOdometrySource(bridge, port=int(cfg.get('udp_port', VIO_UDP_DEFAULT_PORT)))
         where = f"UDP 127.0.0.1:{source.port}"
@@ -1400,10 +1415,19 @@ def start_from_config(cfg: Optional[dict], sender: Optional[Callable] = None,
         handover = vio_handover.VioHandover(
             bridge, hc, fc=handover_fc,
             sidecar_epoch=lambda: None if source.last is None else source.last.reset_counter, log=log)
+    elif fc_cfg is not None:
+        # a ROS 2 source has no sidecar reset counter: every return re-anchors
+        handover = vio_handover.VioFallback(
+            bridge, fc_cfg, fc=handover_fc,
+            sidecar_epoch=lambda: getattr(getattr(source, 'last', None), 'reset_counter', None), log=log)
     bridge.start()
     log(f"bridge started: {where}, {convention}, {bridge.message} at {bridge.rate_hz:g} Hz")
     if handover is not None:
         handover.start()
-        log(f"handover started: VIO (set {hc.vio_set}) above {hc.up_m:g} m camera height, "
-            f"set {hc.fallback_set} below {hc.down_m:g} m or when unhealthy")
+        if hc is not None:
+            log(f"handover started: VIO (set {hc.vio_set}) above {hc.up_m:g} m camera height, "
+                f"set {hc.fallback_set} below {hc.down_m:g} m or when unhealthy")
+        else:
+            log(f"flow fallback started: VIO on set {fc_cfg.vio_set}, set {fc_cfg.fallback_set} when "
+                f"unhealthy, back {'automatically' if fc_cfg.auto_return else 'by the operator'}")
     return VioRuntime(bridge, source, handover)

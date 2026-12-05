@@ -114,7 +114,7 @@ To set it up:
 5. In `config.yaml`, set `vio.handover.enabled: true`. Set
    `vio.handover.rangefinder_to_camera_m` to the camera height minus the
    rangefinder reading. Keep `vio.handover.rangefinder_id` at 0.
-6. Leave `vio.fallback_source_set` unset. The handover selects the sets itself.
+6. Leave `vio.fallback` and `vio.fallback_source_set` unset. The handover selects the sets itself.
 7. Restart `drone-api`. The heartbeat `vio.handover` block shows the state,
    the source set and the camera height.
 8. Do a hover test at 3 m. Check that `vio.handover.state` is `vio` and the

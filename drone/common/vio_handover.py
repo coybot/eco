@@ -211,6 +211,26 @@ def wrap_pi(a: float) -> float:
     return (a + math.pi) % (2 * math.pi) - math.pi
 
 
+def anchor_onto_ekf(bridge, raw, ekf):
+    """Rotate and shift the VIO's world so its newest pose is the EKF's.
+    Only while the EKF does not use this odometry. Returns (yaw rad, offset)."""
+    (pn, pe, pd), _, yaw_ekf = ekf
+    dyaw = wrap_pi(yaw_ekf - yaw_of(raw.r_nb))
+    c, s = math.cos(dyaw), math.sin(dyaw)
+    p = raw.pos
+    off = (pn - (c * p[0] - s * p[1]), pe - (s * p[0] + c * p[1]), pd - p[2])
+    bridge.set_anchor(dyaw, off)
+    return dyaw, off
+
+
+def speed_diff(raw, ekf) -> Optional[float]:
+    """|horizontal speed of the VIO - of the EKF|, m/s, or None without a VIO velocity."""
+    if raw.vel is None:
+        return None
+    v_raw = vb.mat_vec(raw.r_nb, raw.vel)              # NED-ish, VIO heading
+    return abs(math.hypot(v_raw[0], v_raw[1]) - math.hypot(ekf[1][0], ekf[1][1]))
+
+
 class VioHandover:
     """The state machine above. Call step() (tests) or start() its thread."""
 
@@ -409,23 +429,10 @@ class VioHandover:
         except Exception as e:
             self._event('tracker restart request failed', error=repr(e))
 
-    @staticmethod
-    def _speed_diff(raw, ekf) -> Optional[float]:
-        if raw.vel is None:
-            return None
-        v_raw = vb.mat_vec(raw.r_nb, raw.vel)              # NED-ish, VIO heading
-        sp_vio = math.hypot(v_raw[0], v_raw[1])
-        sp_ekf = math.hypot(ekf[1][0], ekf[1][1])
-        return abs(sp_vio - sp_ekf)
+    _speed_diff = staticmethod(speed_diff)
 
     def _anchor(self, raw, ekf):
-        """Rotate and shift the VIO's world so its newest pose is the EKF's."""
-        (pn, pe, pd), _, yaw_ekf = ekf
-        dyaw = wrap_pi(yaw_ekf - yaw_of(raw.r_nb))
-        c, s = math.cos(dyaw), math.sin(dyaw)
-        p = raw.pos
-        off = (pn - (c * p[0] - s * p[1]), pe - (s * p[0] + c * p[1]), pd - p[2])
-        self.bridge.set_anchor(dyaw, off)
+        dyaw, off = anchor_onto_ekf(self.bridge, raw, ekf)
         self._event('anchored', yaw_deg=round(math.degrees(dyaw), 2), offset=[round(v, 3) for v in off])
 
     # -- reporting / thread ----------------------------------------------------
@@ -439,6 +446,203 @@ class VioHandover:
             return
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name='vio-handover', daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+        self._thread = None
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                self.step()
+            except Exception as e:
+                self._log(f"tick failed: {e!r}")
+            self._stop.wait(self.cfg.tick_s)
+
+
+# ---------------------------------------------------------------------------
+# VIO first, optical flow as the fallback (gps_denied_flow_fallback.param)
+# ---------------------------------------------------------------------------
+INIT, READY = 'init', 'ready'
+
+
+class FallbackConfig:
+    KEYS = ('enabled', 'fallback_set', 'vio_set', 'settle_s', 'max_speed_diff_mps',
+            'keep_anchor', 'auto_return', 'tick_s')
+
+    def __init__(self, enabled: bool = False, fallback_set: int = 2, vio_set: int = 1,
+                 settle_s: float = 2.0, max_speed_diff_mps: float = 0.5, keep_anchor: bool = True,
+                 auto_return: bool = True, tick_s: float = 0.05):
+        if fallback_set not in (1, 2, 3) or vio_set not in (1, 2, 3) or fallback_set == vio_set:
+            raise ValueError("vio.fallback: fallback_set and vio_set must be different sets 1..3")
+        self.enabled = bool(enabled)
+        self.fallback_set, self.vio_set = int(fallback_set), int(vio_set)
+        self.settle_s = float(settle_s)
+        self.max_speed_diff_mps = float(max_speed_diff_mps)
+        self.keep_anchor = bool(keep_anchor)
+        self.auto_return = bool(auto_return)
+        self.tick_s = float(tick_s)
+
+    @classmethod
+    def from_dict(cls, d: Optional[dict]) -> 'FallbackConfig':
+        d = dict(d or {})
+        unknown = set(d) - set(cls.KEYS)
+        if unknown:
+            raise ValueError(f"vio.fallback: unknown keys {sorted(unknown)}; allowed {sorted(cls.KEYS)}")
+        return cls(**d)
+
+
+class VioFallback:
+    """The VIO is the source from take-off (set `vio_set`, the FC's boot
+    default 1); flow is the fallback (`fallback_set` 2). The companion owns the
+    VIO's anchor, as in VioHandover; the FC does no alignment of its own
+    (EK3_SRC_OPTIONS 0).
+
+      * At start the EKF has used the VIO since boot: its world is the VIO's
+        (no anchor). The sidecar's reset counter then is the anchor's.
+      * VIO unhealthy: set `fallback_set` at once, sent without the link lock
+        (the bridge's own thread), then confirmed with an ACKed command.
+      * Healthy again for `settle_s`, with the VIO's horizontal speed within
+        `max_speed_diff_mps` of the EKF's: decide the anchor while the EKF is
+        still on flow. Same reset counter as the anchor (the tracker survived):
+        keep it, and the EKF takes the VIO's position at the switch back
+        (posxy_source_reset; with bit 1 off nothing moves the VIO onto the
+        flow-drifted EKF). A new counter (a restart or a re-chain after a loss;
+        a new world): anchor the VIO onto the EKF's position and heading,
+        because ExternalNav yaw would otherwise snap to the new world's.
+      * Then back to `vio_set` (`auto_return`), or wait in READY for the
+        operator (RC switch or MAV_CMD_SET_EKF_SOURCE_SET) with the anchor
+        already set.
+    """
+
+    def __init__(self, bridge: vb.VioBridge, cfg: FallbackConfig, fc=None,
+                 sidecar_epoch: Optional[Callable[[], Optional[int]]] = None,
+                 clock: Callable[[], float] = time.monotonic, log: Callable[[str], None] = _log):
+        self.bridge, self.cfg = bridge, cfg
+        self.fc = fc if fc is not None else DroneSdkFc()
+        self._epoch = sidecar_epoch or (lambda: None)
+        self._clock, self._log = clock, log
+        self.state = INIT
+        self.on_set = None
+        self.events = []
+        self._anchor_epoch = None
+        self._healthy_since = None
+        self._speed_ok_since = None
+        self._last_cmd_t = -1e9
+        self._lock = threading.Lock()
+        self._thread = None
+        self._stop = threading.Event()
+        self.switches = {'to_vio': 0, 'to_fallback': 0, 'refused': 0}
+        if hasattr(bridge, 'add_health_listener'):
+            bridge.add_health_listener(self._on_bridge_health)
+
+    def _event(self, what, **detail):
+        self.events.append((round(self._clock(), 3), what, detail))
+        self._log(f"{what} {detail if detail else ''}")
+
+    def _on_bridge_health(self, ok: bool, reason: str):
+        if ok or self.state not in (VIO, READY):
+            return
+        self._send_fallback(f"VIO unhealthy: {reason}")
+
+    def _send_fallback(self, why: str):
+        self.state = FALLBACK
+        self.switches['to_fallback'] += 1
+        self._healthy_since = self._speed_ok_since = None
+        self._last_cmd_t = self._clock()
+        self.on_set = 0                  # sent, not acknowledged: the tick confirms it
+        try:
+            self.fc.send_source_set(self.cfg.fallback_set)
+            self._event(f"source set {self.cfg.fallback_set} sent", why=why)
+        except Exception as e:
+            self._event(f"source set {self.cfg.fallback_set} send failed", error=repr(e))
+
+    def _command(self, n: int, why: str) -> bool:
+        self._last_cmd_t = self._clock()
+        ok = self.fc.set_source_set(n)
+        if ok:
+            self.on_set = n
+        else:
+            self.switches['refused'] += 1
+        self._event(f"source set {n} {'accepted' if ok else 'REFUSED'}", why=why)
+        return ok
+
+    def step(self) -> str:
+        with self._lock:
+            return self._step()
+
+    def _step(self) -> str:
+        now = self._clock()
+        cfg = self.cfg
+        healthy = self.bridge.healthy
+        if self.state in (VIO, READY) and not healthy:
+            self._send_fallback(f"VIO unhealthy: {self.bridge.health()['reason']}")
+            return self.state
+        if self.state == INIT:
+            if healthy:
+                self._anchor_epoch = self._epoch()
+                self.state = VIO
+                self._event('VIO is the source from boot', sidecar_reset_counter=self._anchor_epoch)
+            return self.state
+        if self.state in (VIO, READY):
+            return self.state
+
+        # FALLBACK: make sure the FC is on flow (ACKed), then wait for the VIO
+        if self.on_set != cfg.fallback_set:
+            # 0: sent at once, confirm now; -1: refused, retry every second
+            if self.on_set == 0 or now - self._last_cmd_t > 1.0:
+                if not self._command(cfg.fallback_set, 'confirm' if self.on_set == 0 else 'retry'):
+                    self.on_set = -1
+            return self.state
+        if not healthy:
+            self._healthy_since = self._speed_ok_since = None
+            return self.state
+        if self._healthy_since is None:
+            self._healthy_since = now
+        ekf = self.fc.ekf()
+        raw = self.bridge.latest_raw()
+        if ekf is None or raw is None:
+            return self.state
+        diff = speed_diff(raw, ekf)
+        if diff is None or diff > cfg.max_speed_diff_mps:
+            self._speed_ok_since = None
+            return self.state
+        if self._speed_ok_since is None:
+            self._speed_ok_since = now
+        if now - self._healthy_since < cfg.settle_s or now - self._speed_ok_since < cfg.settle_s:
+            return self.state
+        epoch = self._epoch()
+        if cfg.keep_anchor and epoch is not None and epoch == self._anchor_epoch:
+            self._event('anchor kept', sidecar_reset_counter=epoch)
+        else:
+            dyaw, off = anchor_onto_ekf(self.bridge, raw, ekf)
+            self._anchor_epoch = epoch
+            self._event('anchored', yaw_deg=round(math.degrees(dyaw), 2),
+                        offset=[round(v, 3) for v in off], sidecar_reset_counter=epoch)
+        if not cfg.auto_return:
+            self.state = READY
+            self._event('ready: anchor set, waiting for the operator to select set '
+                        f'{cfg.vio_set}')
+            return self.state
+        if self._command(cfg.vio_set, f"VIO healthy {now - self._healthy_since:.1f} s, "
+                                      f"speed agrees within {diff:.2f} m/s"):
+            self.state = VIO
+            self.switches['to_vio'] += 1
+            if not self.bridge.healthy:
+                self._send_fallback(f"VIO unhealthy: {self.bridge.health()['reason']}")
+        return self.state
+
+    def health(self) -> dict:
+        return {'state': self.state, 'sourceSet': self.on_set, 'switches': dict(self.switches)}
+
+    def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name='vio-fallback', daemon=True)
         self._thread.start()
 
     def stop(self, timeout: float = 2.0):
