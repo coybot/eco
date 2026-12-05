@@ -1,0 +1,487 @@
+From 5effb2173dfe613cd2c6c626272029022fda8020 Mon Sep 17 00:00:00 2001
+From: ys1382 <ys1382@gmail.com>
+Date: Fri, 4 Dec 2026 16:15:50 -0800
+Subject: [PATCH 1/4] AC_NeuralFly: Neural-Fly-style wind adaptation library
+
+Estimates the residual acceleration (measured specific force minus
+g*throttle_out/throttle_hover along body z, NED), feeds it with velocity,
+attitude and motor thrusts to the neuralfly Rust library (C ABI, neuralfly.h)
+at 50 Hz, and provides a clamped, slew-limited feedforward. NFLY_ENABLE 0 does
+nothing; 2 adapts and logs (NFI/NFO) without feedforward.
+Compiled only when AP_NEURALFLY_ENABLED is set by the build.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libraries/AC_NeuralFly/AC_NeuralFly.cpp      | 291 +++++++++++++++++++
+ libraries/AC_NeuralFly/AC_NeuralFly.h        |  83 ++++++
+ libraries/AC_NeuralFly/AC_NeuralFly_config.h |   9 +
+ libraries/AC_NeuralFly/neuralfly.h           |  56 ++++
+ 4 files changed, 439 insertions(+)
+ create mode 100644 libraries/AC_NeuralFly/AC_NeuralFly.cpp
+ create mode 100644 libraries/AC_NeuralFly/AC_NeuralFly.h
+ create mode 100644 libraries/AC_NeuralFly/AC_NeuralFly_config.h
+ create mode 100644 libraries/AC_NeuralFly/neuralfly.h
+
+diff --git a/libraries/AC_NeuralFly/AC_NeuralFly.cpp b/libraries/AC_NeuralFly/AC_NeuralFly.cpp
+new file mode 100644
+index 0000000000..31256cd5f6
+--- /dev/null
++++ b/libraries/AC_NeuralFly/AC_NeuralFly.cpp
+@@ -0,0 +1,291 @@
++#include "AC_NeuralFly_config.h"
++
++#if AP_NEURALFLY_ENABLED
++
++#include "AC_NeuralFly.h"
++
++#include <string.h>
++#include <AP_HAL/AP_HAL.h>
++#include <AP_AHRS/AP_AHRS.h>
++#include <AP_Motors/AP_Motors_Class.h>
++#include <AP_Logger/AP_Logger.h>
++#include <GCS_MAVLink/GCS.h>
++
++// Adaptation and logging rate (the rate the basis was trained at).
++static constexpr uint32_t NFLY_STEP_US = 20000;
++// A longer gap between steps restarts the adaptation.
++static constexpr float NFLY_MAX_GAP_S = 0.5f;
++
++static_assert(sizeof(nf_state_t) == (9 + 9 + 6 + 2) * 4, "nf_state_t layout");
++
++const AP_Param::GroupInfo AC_NeuralFly::var_info[] = {
++    // @Param: ENABLE
++    // @DisplayName: Neural-Fly wind adaptation
++    // @Description: 0: off, the vehicle is stock. 1: adapt and apply the predicted residual acceleration as feedforward in the position controller. 2: adapt and log only, no feedforward (training data).
++    // @Values: 0:Disabled,1:Enabled,2:Log only
++    // @User: Advanced
++    AP_GROUPINFO("ENABLE", 1, AC_NeuralFly, _enable, 0),
++
++    // @Param: MODE
++    // @DisplayName: Neural-Fly basis
++    // @Description: 0: learned basis (Neural-Fly). 1: constant basis (NF-Constant, an adaptive disturbance observer).
++    // @Values: 0:Learned basis,1:Constant
++    // @User: Advanced
++    AP_GROUPINFO("MODE", 2, AC_NeuralFly, _mode, 0),
++
++    // @Param: LAMBDA
++    // @DisplayName: Neural-Fly forgetting rate
++    // @Description: Decay rate of the adapted coefficients
++    // @Units: Hz
++    // @Range: 0 1
++    // @User: Advanced
++    AP_GROUPINFO("LAMBDA", 3, AC_NeuralFly, _lambda, 0.01f),
++
++    // @Param: Q
++    // @DisplayName: Neural-Fly process noise
++    // @Description: Continuous-time process noise on each adapted coefficient. Higher adapts faster.
++    // @Range: 0 100
++    // @User: Advanced
++    AP_GROUPINFO("Q", 4, AC_NeuralFly, _q, 0.05f),
++
++    // @Param: R
++    // @DisplayName: Neural-Fly measurement noise
++    // @Description: Continuous-time measurement noise of the residual acceleration. Higher adapts slower.
++    // @Range: 0.00001 10
++    // @User: Advanced
++    AP_GROUPINFO("R", 5, AC_NeuralFly, _r, 0.005f),
++
++    // @Param: ACC_MAX
++    // @DisplayName: Neural-Fly feedforward limit
++    // @Description: Maximum magnitude of the predicted residual acceleration that is applied
++    // @Units: m/s/s
++    // @Range: 0 10
++    // @User: Advanced
++    AP_GROUPINFO("ACC_MAX", 6, AC_NeuralFly, _acc_max, 8.0f),
++
++    // @Param: SLEW
++    // @DisplayName: Neural-Fly feedforward slew limit
++    // @Description: Maximum rate of change of the applied feedforward
++    // @Units: m/s/s/s
++    // @Range: 0.1 100
++    // @User: Advanced
++    AP_GROUPINFO("SLEW", 7, AC_NeuralFly, _slew, 10.0f),
++
++    // @Param: OPTIONS
++    // @DisplayName: Neural-Fly options
++    // @Bitmask: 0:Horizontal feedforward only
++    // @User: Advanced
++    AP_GROUPINFO("OPTIONS", 8, AC_NeuralFly, _options, 0),
++
++    AP_GROUPEND
++};
++
++AC_NeuralFly::AC_NeuralFly()
++{
++    AP_Param::setup_object_defaults(this, var_info);
++    memset(&_state, 0, sizeof(_state));
++    memset(&_cfg, 0, sizeof(_cfg));
++    _configured = false;
++    _failed = false;
++    _last_loop_us = 0;
++    _last_step_us = 0;
++    _res_n = 0;
++    _ff_active = false;
++}
++
++bool AC_NeuralFly::configure()
++{
++    nf_config_t cfg {};
++    cfg.lambda = _lambda;
++    cfg.q = _q;
++    cfg.r = _r;
++    cfg.p0 = 1.0f;
++    cfg.a_max = _acc_max;
++    cfg.mode = (_mode == 1) ? NF_MODE_CONSTANT : NF_MODE_NF;
++    if (_configured && memcmp(&cfg, &_cfg, sizeof(cfg)) == 0) {
++        return true;
++    }
++    if (nf_state_size() != sizeof(nf_state_t)) {
++        GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "NFLY: library mismatch, disabled");
++        _failed = true;
++        return false;
++    }
++    if (nf_init(&_state, &cfg) != NF_OK) {
++        // Invalid parameters: stay off until they change.
++        if (!_failed) {
++            GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "NFLY: bad parameters");
++        }
++        _cfg = cfg;
++        _configured = false;
++        _failed = true;
++        return false;
++    }
++    if (!_configured) {
++        GCS_SEND_TEXT(MAV_SEVERITY_INFO, "NFLY: mode %u basis 0x%08lx", unsigned(cfg.mode), (unsigned long)nf_weights_id());
++    }
++    _cfg = cfg;
++    _configured = true;
++    _failed = false;
++    _pred_ned_mss.zero();
++    return true;
++}
++
++void AC_NeuralFly::update(bool flying)
++{
++    const Enable en = Enable(_enable.get());
++    if (en == Enable::DISABLED && _ff_ned_mss.is_zero()) {
++        // Stock behaviour: nothing to compute, no feedforward.
++        _ff_active = false;
++        _configured = false;
++        _last_loop_us = 0;
++        _last_step_us = 0;
++        _res_n = 0;
++        _res_sum.zero();
++        return;
++    }
++
++    const uint64_t now_us = AP_HAL::micros64();
++    const float loop_dt = (_last_loop_us == 0) ? 0.0f : (now_us - _last_loop_us) * 1.0e-6f;
++    _last_loop_us = now_us;
++
++    if (en != Enable::DISABLED) {
++        if (!configure()) {
++            _pred_ned_mss.zero();
++        } else {
++            step(now_us, flying);
++        }
++    }
++
++    // Target feedforward, then slew-limit what is applied.
++    Vector3f target;
++    if (en == Enable::ENABLED && flying && _configured) {
++        target = _pred_ned_mss;
++        if ((_options.get() & int16_t(Option::HORIZONTAL_ONLY)) != 0) {
++            target.z = 0.0f;
++        }
++    }
++    Vector3f delta = target - _ff_ned_mss;
++    const float max_delta = MAX(_slew.get(), 0.1f) * loop_dt;
++    const float len = delta.length();
++    if (len > max_delta) {
++        delta *= max_delta / len;
++    }
++    _ff_ned_mss += delta;
++    if (_ff_ned_mss.is_nan() || _ff_ned_mss.is_inf()) {
++        _ff_ned_mss.zero();
++    }
++    _ff_active = (en == Enable::ENABLED) || !_ff_ned_mss.is_zero();
++}
++
++void AC_NeuralFly::step(uint64_t now_us, bool flying)
++{
++    AP_Motors *motors = AP::motors();
++    if (motors == nullptr) {
++        return;
++    }
++    const AP_AHRS &ahrs = AP::ahrs();
++
++    // Residual acceleration: measured specific force (NED) minus the estimated thrust
++    // acceleration along -z body. At hover: f = (0,0,-g), z_body = (0,0,1), thrust = g.
++    const float thr_hover = motors->get_throttle_hover();
++    if (is_positive(thr_hover)) {
++        const Vector3f z_body_ned = ahrs.get_rotation_body_to_ned().colz();
++        const float thrust_acc = GRAVITY_MSS * motors->get_throttle_out() / thr_hover;
++        _res_sum += ahrs.get_accel_ef() + z_body_ned * thrust_acc;
++        _res_n++;
++    }
++
++    if (_last_step_us == 0) {
++        _last_step_us = now_us;
++        _res_sum.zero();
++        _res_n = 0;
++        return;
++    }
++    if (now_us - _last_step_us < NFLY_STEP_US || _res_n == 0) {
++        return;
++    }
++    const float dt = (now_us - _last_step_us) * 1.0e-6f;
++    _last_step_us = now_us;
++    const Vector3f y = _res_sum / float(_res_n);
++    _res_sum.zero();
++    _res_n = 0;
++
++    // Features: NED velocity, attitude quaternion (body to NED), motor thrusts.
++    float x[NF_DIM_X] {};
++    Vector3f vel;
++    if (!ahrs.get_velocity_NED(vel)) {
++        vel.zero();
++    }
++    Quaternion quat;
++    ahrs.get_quat_body_to_ned(quat);
++    x[0] = vel.x; x[1] = vel.y; x[2] = vel.z;
++    x[3] = quat.q1; x[4] = quat.q2; x[5] = quat.q3; x[6] = quat.q4;
++    for (uint8_t i = 0; i < 4; i++) {
++        float thr = 0.0f;
++        if (motors->get_thrust(i, thr)) {
++            x[7 + i] = thr;
++        }
++    }
++
++    int32_t status;
++    if (!flying || dt > NFLY_MAX_GAP_S) {
++        // On the ground or after a gap: start from scratch.
++        nf_reset(&_state);
++        _pred_ned_mss.zero();
++        status = 2;
++    } else {
++        Vector3f pred;
++        status = nf_step(&_state, x, &y.x, dt, &pred.x);
++        _pred_ned_mss = pred;
++    }
++    log(now_us, x, y, status);
++}
++
++void AC_NeuralFly::log(uint64_t now_us, const float x[NF_DIM_X], const Vector3f &y, int32_t status) const
++{
++#if HAL_LOGGING_ENABLED
++    AP_Logger *logger = AP_Logger::get_singleton();
++    if (logger == nullptr || !logger->should_log(0xFFFFFFFF)) {
++        return;
++    }
++    // @LoggerMessage: NFI
++    // @Description: Neural-Fly inputs
++    // @Field: TimeUS: Time since system startup
++    // @Field: VN: velocity north
++    // @Field: VE: velocity east
++    // @Field: VD: velocity down
++    // @Field: Q1: attitude quaternion w
++    // @Field: Q2: attitude quaternion x
++    // @Field: Q3: attitude quaternion y
++    // @Field: Q4: attitude quaternion z
++    // @Field: M1: motor 1 thrust
++    // @Field: M2: motor 2 thrust
++    // @Field: M3: motor 3 thrust
++    // @Field: M4: motor 4 thrust
++    logger->Write("NFI", "TimeUS,VN,VE,VD,Q1,Q2,Q3,Q4,M1,M2,M3,M4", "snnn--------", "F000--------",
++                  "Qfffffffffff", now_us, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10]);
++    // @LoggerMessage: NFO
++    // @Description: Neural-Fly residual, prediction and applied feedforward
++    // @Field: TimeUS: Time since system startup
++    // @Field: RN: measured residual acceleration north (window mean)
++    // @Field: RE: measured residual acceleration east
++    // @Field: RD: measured residual acceleration down
++    // @Field: PN: predicted residual acceleration north
++    // @Field: PE: predicted residual acceleration east
++    // @Field: PD: predicted residual acceleration down
++    // @Field: FN: applied feedforward north
++    // @Field: FE: applied feedforward east
++    // @Field: FD: applied feedforward down
++    // @Field: Thr: throttle out
++    // @Field: ThH: throttle hover
++    // @Field: St: library status (0 ok, 1 clamped, 2 reset/ground, <0 error)
++    const AP_Motors *motors = AP::motors();
++    logger->Write("NFO", "TimeUS,RN,RE,RD,PN,PE,PD,FN,FE,FD,Thr,ThH,St", "sooooooooo---", "F000000000---",
++                  "Qfffffffffffb", now_us, y.x, y.y, y.z, _pred_ned_mss.x, _pred_ned_mss.y, _pred_ned_mss.z,
++                  _ff_ned_mss.x, _ff_ned_mss.y, _ff_ned_mss.z,
++                  motors ? motors->get_throttle_out() : 0.0f, motors ? motors->get_throttle_hover() : 0.0f,
++                  int8_t(status));
++#endif
++}
++
++#endif  // AP_NEURALFLY_ENABLED
+diff --git a/libraries/AC_NeuralFly/AC_NeuralFly.h b/libraries/AC_NeuralFly/AC_NeuralFly.h
+new file mode 100644
+index 0000000000..12d1613c1f
+--- /dev/null
++++ b/libraries/AC_NeuralFly/AC_NeuralFly.h
+@@ -0,0 +1,83 @@
++#pragma once
++
++/*
++  Neural-Fly-style wind adaptation for multicopters.
++
++  Every main loop this estimates the residual (aerodynamic) acceleration
++      r = f_ned + g * throttle_out / throttle_hover * z_body_ned      (NED, m/s^2)
++  i.e. the measured specific force minus the acceleration the motors are estimated to
++  produce. Working in acceleration avoids needing the vehicle mass. At 50 Hz the
++  window-averaged residual and the features (NED velocity, attitude quaternion, the four
++  motor thrust outputs) go to the neuralfly Rust library, which adapts the last layer of
++  a learned basis (or a constant, NF-Constant) and predicts the residual.
++  AC_PosControl subtracts the prediction from its acceleration target (horizontal) and
++  adds the matching thrust (vertical), bounded by NFLY_ACC_MAX and slew-limited by
++  NFLY_SLEW.
++
++  NFLY_ENABLE = 0 leaves the vehicle exactly stock: nothing is computed and the position
++  controller's arithmetic is unchanged. NFLY_ENABLE = 2 adapts and logs but applies no
++  feedforward (for collecting training data).
++ */
++
++#include "AC_NeuralFly_config.h"
++
++#if AP_NEURALFLY_ENABLED
++
++#include <AP_Param/AP_Param.h>
++#include <AP_Math/AP_Math.h>
++#include "neuralfly.h"
++
++class AC_NeuralFly {
++public:
++    AC_NeuralFly();
++
++    CLASS_NO_COPY(AC_NeuralFly);
++
++    static const struct AP_Param::GroupInfo var_info[];
++
++    // Call once per main loop, before the flight mode runs. flying: armed and not landed.
++    void update(bool flying);
++
++    // Feedforward for AC_PosControl: predicted residual acceleration, NED, m/s^2.
++    const Vector3f &get_accel_ff_ned_mss() const { return _ff_ned_mss; }
++    // True when the position controller should apply the feedforward.
++    bool ff_active() const { return _ff_active; }
++
++    enum class Enable : int8_t {
++        DISABLED = 0,
++        ENABLED = 1,
++        LOG_ONLY = 2,
++    };
++    enum class Option : int16_t {
++        HORIZONTAL_ONLY = (1U << 0),   // no vertical (thrust) feedforward
++    };
++
++private:
++    bool configure();
++    void step(uint64_t now_us, bool flying);
++    void log(uint64_t now_us, const float x[NF_DIM_X], const Vector3f &y, int32_t status) const;
++
++    AP_Int8 _enable;
++    AP_Int8 _mode;
++    AP_Float _lambda;
++    AP_Float _q;
++    AP_Float _r;
++    AP_Float _acc_max;
++    AP_Float _slew;
++    AP_Int16 _options;
++
++    nf_state_t _state;
++    nf_config_t _cfg;
++    bool _configured;
++    bool _failed;
++
++    uint64_t _last_loop_us;
++    uint64_t _last_step_us;
++    Vector3f _res_sum;
++    uint16_t _res_n;
++    Vector3f _pred_ned_mss;
++    Vector3f _ff_ned_mss;
++    bool _ff_active;
++};
++
++#endif  // AP_NEURALFLY_ENABLED
+diff --git a/libraries/AC_NeuralFly/AC_NeuralFly_config.h b/libraries/AC_NeuralFly/AC_NeuralFly_config.h
+new file mode 100644
+index 0000000000..51ae4668f9
+--- /dev/null
++++ b/libraries/AC_NeuralFly/AC_NeuralFly_config.h
+@@ -0,0 +1,9 @@
++#pragma once
++
++#include <AP_HAL/AP_HAL_Boards.h>
++
++// Enabled by the build only when the neuralfly Rust static library is supplied
++// (NFLY_RUST_LIB=/path/libneuralfly.a at ./waf configure). Off in stock builds.
++#ifndef AP_NEURALFLY_ENABLED
++#define AP_NEURALFLY_ENABLED 0
++#endif
+diff --git a/libraries/AC_NeuralFly/neuralfly.h b/libraries/AC_NeuralFly/neuralfly.h
+new file mode 100644
+index 0000000000..b4366b59e6
+--- /dev/null
++++ b/libraries/AC_NeuralFly/neuralfly.h
+@@ -0,0 +1,56 @@
++/*
++ * C ABI of the neuralfly Rust crate (src/lib.rs). Keep in sync by hand; the C++ wrapper
++ * checks sizeof(nf_state_t) against nf_state_size() at start-up.
++ *
++ * Units: features x[11] = NED velocity (m/s, 3), attitude quaternion body->NED (w,x,y,z),
++ * motor thrust outputs (thrust-linearised, 0..1, 4). Residual y[3] and prediction out[3]:
++ * acceleration, NED, m/s^2.
++ */
++#pragma once
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define NF_DIM_X 11
++#define NF_DIM_Y 3
++#define NF_DIM_A 3
++
++#define NF_MODE_NF 0u
++#define NF_MODE_CONSTANT 1u
++
++#define NF_OK 0
++#define NF_CLAMPED 1
++#define NF_BAD_INPUT (-1)
++#define NF_DIVERGED (-2)
++
++typedef struct {
++    float lambda;  /* forgetting rate, 1/s */
++    float q;       /* process noise Q, per second */
++    float r;       /* measurement noise R, (m/s^2)^2 s */
++    float p0;      /* initial covariance diagonal */
++    float a_max;   /* clamp on |prediction|, m/s^2; <= 0 disables */
++    uint32_t mode; /* NF_MODE_NF or NF_MODE_CONSTANT */
++} nf_config_t;
++
++typedef struct {
++    float a[NF_DIM_A][NF_DIM_Y];
++    float p[NF_DIM_A][NF_DIM_A];
++    nf_config_t cfg;
++    uint32_t m;
++    uint32_t n_updates;
++} nf_state_t;
++
++uint32_t nf_state_size(void);
++uint32_t nf_weights_id(void);
++int32_t nf_init(nf_state_t *state, const nf_config_t *cfg);
++void nf_reset(nf_state_t *state);
++/* y may be NULL: predict without a measurement update. out is zeroed on error returns. */
++int32_t nf_step(nf_state_t *state, const float *x, const float *y, float dt, float *out);
++int32_t nf_basis(const float *x, float *phi);
++
++#ifdef __cplusplus
++}
++#endif

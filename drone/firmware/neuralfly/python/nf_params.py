@@ -8,6 +8,6 @@ They map onto the ArduPilot parameters NFLY_LAMBDA, NFLY_Q, NFLY_R, NFLY_ACC_MAX
 MODE_NF, MODE_CONSTANT = 0, 1
 
 DEFAULTS = {
-    MODE_NF: dict(lam=0.01, q=0.05, r=0.005, p0=1.0, a_max=3.0),
-    MODE_CONSTANT: dict(lam=0.01, q=0.05, r=0.005, p0=1.0, a_max=3.0),
+    MODE_NF: dict(lam=0.01, q=0.05, r=0.005, p0=1.0, a_max=8.0),
+    MODE_CONSTANT: dict(lam=0.01, q=0.05, r=0.005, p0=1.0, a_max=8.0),
 }

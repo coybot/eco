@@ -1,0 +1,40 @@
+From 8408d0ebd4b22a6232c701fe57bda790c7d1b37b Mon Sep 17 00:00:00 2001
+From: ys1382 <ys1382@gmail.com>
+Date: Fri, 4 Dec 2026 15:59:10 -0800
+Subject: [PATCH] mac-build-only: drop PACKED from AP_FWVersion and -ld_classic
+ (Xcode 27 linker)
+
+Not part of the Neural-Fly feature. Needed only to link SITL on macOS with Xcode 27:
+ld rejects the misaligned pointer in the packed AP_FWVersion and no longer supports
+-ld_classic.
+---
+ Tools/ardupilotwaf/boards.py       | 2 +-
+ libraries/AP_Common/AP_FWVersion.h | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/Tools/ardupilotwaf/boards.py b/Tools/ardupilotwaf/boards.py
+index dbe4694d4c..c415f289e5 100644
+--- a/Tools/ardupilotwaf/boards.py
++++ b/Tools/ardupilotwaf/boards.py
+@@ -545,7 +545,7 @@ class Board:
+         if cfg.env.DEST_OS == 'darwin':
+             if self.cc_version_gte(cfg, 15, 0):
+                 env.LINKFLAGS += [
+-                    '-Wl,-dead_strip,-ld_classic',
++                    '-Wl,-dead_strip',
+                 ]
+             else:
+                 env.LINKFLAGS += [
+diff --git a/libraries/AP_Common/AP_FWVersion.h b/libraries/AP_Common/AP_FWVersion.h
+index 95a7eb50d1..8a2d7cc7b1 100644
+--- a/libraries/AP_Common/AP_FWVersion.h
++++ b/libraries/AP_Common/AP_FWVersion.h
+@@ -4,7 +4,7 @@
+ #include <AP_Common/AP_Common.h>
+ #include <AP_HAL/AP_HAL_Boards.h>
+ 
+-class PACKED AP_FWVersion {
++class AP_FWVersion {
+ 
+ public:
+     /**
