@@ -55,6 +55,10 @@ class AgentSnapshot:
     recovery_lateral_m: float = 3.0 # sideways nudge when stalled
     recovery_climb_m: float = 4.0   # extra altitude on a stall-recovery waypoint
     rtl_dist_m: float = 20.0        # distance beyond which a struggling agent is recalled
+    # False when the vehicle's controller holds its own altitude floor and flies low on
+    # purpose (depthnav ducks under obstacles): the low-altitude climb guard would then
+    # fight it. Set from the controller, never from vclass. Default keeps the guard.
+    low_alt_guard: bool = True
 
 
 def snapshot_caps(vc) -> dict:
@@ -409,7 +413,8 @@ class RuleBasedSmart:
                     del self._alt_sep[aid]
 
             # Quad low altitude guard
-            if a.is_aerial and len(a.pos) > 2 and a.pos[2] < a.low_alt_m:
+            if (a.is_aerial and a.low_alt_guard and len(a.pos) > 2
+                    and a.pos[2] < a.low_alt_m):
                 if len(a.vel) > 2 and a.vel[2] < -0.2:
                     directives.append(Directive(
                         aid, "climb", min(a.low_alt_climb_mps, 0.6 * a.ceiling_m)))

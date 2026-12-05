@@ -277,6 +277,77 @@ def test_runtime_takes_a_controller():
     assert seen == [pytest.approx(5.0)] and out[0] == pytest.approx(0.5)
 
 
+def _descending_runtime(controller):
+    """A runtime at 1.5 m, sinking at 0.5 m/s toward a goal 5 m ahead, smart layer on."""
+    from onboard_l5 import OnboardL5Runtime, Pose
+
+    class T:
+        def pose(self):
+            return Pose(np.array([0, 0, 1.5]), 0.0, np.array([0.5, 0.0, -0.5]))
+
+    class S:
+        def scan(self):
+            return np.full(45, 10.0, np.float32)
+
+    class P:
+        def peers(self):
+            return []
+
+    class A:
+        def send(self, action, vclass, dt):
+            self.last = action
+
+    return OnboardL5Runtime("a", "quadcopter", [8, 0, 1.0], T(), S(), P(), A(),
+                            use_smart=True, controller=controller)
+
+
+def test_low_alt_climb_guard_is_off_for_depthnav_only():
+    duck = np.array([0.5, 0.0, -0.5, 0.0], np.float32)     # fly low on purpose
+
+    def pf_like(agent, obs):                               # no owns_altitude_floor
+        return duck.copy()
+
+    class DnLike:
+        owns_altitude_floor = True
+
+        def __call__(self, agent, obs):
+            return duck.copy()
+
+    rt = _descending_runtime(pf_like)
+    assert rt.smart_low_alt_guard is True
+    assert rt.step(0.1)[2] > 0.0                           # guard climbs: unchanged behaviour
+
+    rt = _descending_runtime(DnLike())
+    assert rt.smart_low_alt_guard is False
+    assert rt.step(0.1)[2] == pytest.approx(-0.5)          # depthnav's descent passes through
+
+    assert dp.DepthnavController.owns_altitude_floor is True
+    from l5_core import reactive_goto_controller
+    assert not getattr(reactive_goto_controller(), "owns_altitude_floor", False)
+    assert _descending_runtime(None).smart_low_alt_guard is True   # default controller
+
+
+def test_smart_layer_gate_only_removes_the_low_alt_climb():
+    from l5_smart import AgentSnapshot, RuleBasedSmart, WorldState
+
+    def kinds(guard, pos, vel, conf=1.0):
+        a = AgentSnapshot(id="a", pos=pos, vel=vel, goal=[30.0, 0.0, 1.0], alive=True,
+                          sensor_ok=True, confidence=conf, vclass="quadcopter",
+                          low_alt_guard=guard)
+        smart = RuleBasedSmart()
+        ws = WorldState(t=0.0, agents=[a], targets=[], interventions=0,
+                        comms_delivery_rate=1.0, active_injects=[])
+        return [(d.kind, d.value) for d in smart.tick(ws)]
+
+    low_sinking = ([0.0, 0.0, 1.5], [1.0, 0.0, -0.5])
+    assert ("climb", 4.0) in kinds(True, *low_sinking)
+    assert all(k != "climb" for k, _ in kinds(False, *low_sinking))
+    # everything else is the same with the gate off
+    assert kinds(False, *low_sinking, conf=0.3) == kinds(True, *low_sinking, conf=0.3)
+    high = ([0.0, 0.0, 5.0], [1.0, 0.0, -0.5])
+    assert kinds(False, *high) == kinds(True, *high)
+
+
 # --------------------------------------------------------------------------- real policy
 @pytest.mark.skipif(not ONNX.exists(), reason="depthnav ONNX not placed in drone/models")
 def test_real_policy_flies_toward_open_goal():

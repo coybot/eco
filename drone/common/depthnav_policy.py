@@ -252,7 +252,13 @@ class DepthnavController:
 
     ``image_fn``, when given, replaces ``frame_source`` + resampling with a callable
     returning depthnav's 72 x 128 metric image directly (simulation harnesses).
+
+    It holds its own altitude floor (``altitude_floor_m``) and flies low on purpose to
+    pass under obstacles, so ``owns_altitude_floor`` tells OnboardL5Runtime to turn the
+    smart layer's low-altitude climb guard off for this vehicle.
     """
+
+    owns_altitude_floor = True
 
     def __init__(self, onnx_path=None, frame_source: Optional[Callable] = None,
                  control_dt: float = 0.1, target_speed_mps: Optional[float] = None,
