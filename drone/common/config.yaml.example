@@ -114,3 +114,8 @@ autonomy_fallback:
   mission_file: fallback_mission.yaml
   control_hz: 10
   max_duration_s: 900           # then RTL, whatever the mission says
+  # Obstacle avoidance in that loop. Default: the L5 potential field. depthnav is a
+  # learned depth-image policy (depthnav_policy.py), selectable but NOT the default:
+  # it needs a FORWARD-facing depth camera (the mission's sensor.serial picks it)
+  # and its ONNX placed by models/setup_models.py --depthnav-onnx.
+  # controller: {type: depthnav, onnx: models/depthnav_small_yaw.onnx}

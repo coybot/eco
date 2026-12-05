@@ -48,6 +48,12 @@ Pre-briefed mission file (YAML, ENU metres from the takeoff point)::
     return_home: true
     on_complete: rtl            # rtl | land | hold
     sensor: {type: d435i, mount_pitch_deg: 0, serial: null}   # or {type: none} (blind)
+                                # optional width/height/fps of the depth stream (640x480@15)
+
+The avoidance controller is config.yaml's ``autonomy_fallback.controller`` (default:
+the L5 potential field). ``{type: depthnav, onnx: models/depthnav_small_yaw.onnx}``
+selects the learned depth-image policy; it reads the same camera, which must face
+forward (``sensor.serial`` picks it).
 
 The team link is config.yaml's own ``team_link:`` section (TeamLink.from_config;
 see drone/platforms/orin/MESH.md), and it must name a ``key_file``: the fallback
@@ -86,6 +92,11 @@ class FallbackConfig:
     mission_file: Optional[str] = None
     control_hz: float = 10.0
     max_duration_s: float = 900.0
+    # Obstacle-avoidance controller for the onboard loop. None = the L5-validated
+    # potential field (l5_core.reactive_goto_controller). {type: depthnav, onnx: ...}
+    # selects the learned depth-image policy (depthnav_policy.py); it needs a
+    # forward-facing depth camera. Not the default: see drone/sim/results/depthnav.
+    controller: Optional[dict] = None
 
     @classmethod
     def from_dict(cls, d, base_dir=None) -> "FallbackConfig":
@@ -94,7 +105,18 @@ class FallbackConfig:
                   cloud_silence_s=float(d.get("cloud_silence_s", 15.0)),
                   mission_file=d.get("mission_file"),
                   control_hz=float(d.get("control_hz", 10.0)),
-                  max_duration_s=float(d.get("max_duration_s", 900.0)))
+                  max_duration_s=float(d.get("max_duration_s", 900.0)),
+                  controller=dict(d["controller"]) if d.get("controller") else None)
+        if cfg.controller is not None:
+            kind = str(cfg.controller.get("type", "potential_field")).lower()
+            if kind not in ("potential_field", "depthnav"):
+                raise ValueError(f"autonomy_fallback.controller.type must be potential_field "
+                                 f"or depthnav, not {kind!r}")
+            if kind == "potential_field":
+                cfg.controller = None
+            elif cfg.controller.get("onnx") and base_dir is not None \
+                    and not Path(cfg.controller["onnx"]).is_absolute():
+                cfg.controller["onnx"] = str(Path(base_dir) / cfg.controller["onnx"])
         if cfg.cloud_silence_s < MIN_SILENCE_S:
             logger.warning(f"autonomy_fallback.cloud_silence_s {cfg.cloud_silence_s:g} s is under "
                            f"{MIN_SILENCE_S:g} s; using {MIN_SILENCE_S:g} s")
@@ -487,6 +509,7 @@ def build_run(sdk, cfg: FallbackConfig, mission: PrebriefedMission, drone_id: st
                                    RealSenseDepthSource)
         from .vehicle_class import get_class
         from .team_link import TeamLink
+        from .depthnav_policy import build_controller
     except ImportError:  # device flat-install path
         from onboard_l5 import OnboardL5Runtime, StaticGoalAllocator, TeamLinkPeers
         from team_alloc_onboard import ImplicitTeamAllocator, frame_from_home, roster_from_briefing
@@ -494,6 +517,7 @@ def build_run(sdk, cfg: FallbackConfig, mission: PrebriefedMission, drone_id: st
                                   RealSenseDepthSource)
         from vehicle_class import get_class
         from team_link import TeamLink
+        from depthnav_policy import build_controller
 
     vc = get_class(vehicle_type)
     if mission.allocation == "team":
@@ -508,10 +532,24 @@ def build_run(sdk, cfg: FallbackConfig, mission: PrebriefedMission, drone_id: st
     cleanups = []
     try:
         st = str(mission.sensor.get("type", "d435i")).lower()
+        learned = cfg.controller is not None
+        if learned and (st != "d435i" or not vc.is_aerial):
+            raise RuntimeError(f"autonomy_fallback.controller {cfg.controller.get('type')} needs "
+                               f"an aerial vehicle and a d435i depth camera (sensor.type {st})")
         source = None
         if st == "d435i":
-            source = RealSenseDepthSource(serial=mission.sensor.get("serial")).start()
+            # serial picks the camera: depthnav needs a FORWARD-facing one, and the
+            # quadcopter's D435i points down today.
+            source = RealSenseDepthSource(
+                serial=mission.sensor.get("serial"),
+                width=int(mission.sensor.get("width", 640)),
+                height=int(mission.sensor.get("height", 480)),
+                fps=int(mission.sensor.get("fps", 15))).start()
             cleanups.append(source.stop)
+        controller = build_controller(
+            cfg.controller, frame_source=source, control_dt=1.0 / max(cfg.control_hz, 1e-3),
+            mount_pitch_deg=float(mission.sensor.get("mount_pitch_deg", 0.0))) \
+            if learned else None
         telemetry = ArduPilotTelemetry(sdk=sdk)
         if source is not None:
             sensor = DepthScanSensor(
@@ -544,7 +582,8 @@ def build_run(sdk, cfg: FallbackConfig, mission: PrebriefedMission, drone_id: st
         runtime = OnboardL5Runtime(
             drone_id, vc.name, None, telemetry=telemetry, sensor=sensor,
             peers=TeamLinkPeers(link, mission.roster_vclass()),
-            actuator=ScaledActuator(actuator, telemetry), allocator=allocator, team_link=link)
+            actuator=ScaledActuator(actuator, telemetry), allocator=allocator, team_link=link,
+            controller=controller)
     except Exception:
         for c in reversed(cleanups):
             try:
