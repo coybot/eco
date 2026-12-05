@@ -14,11 +14,16 @@ Run: cd eco && python3 -m pytest drone/common/tests/test_iot_policy_covers_publi
 
 import fnmatch
 import re
+import os
+
+import pytest
 from pathlib import Path
 
 ECO = Path(__file__).resolve().parents[3]
 COMMON = ECO / "drone" / "common"
-TEMPLATE = ECO / "aws" / "template.yaml"
+TEMPLATE = Path(os.environ.get("COYBOT_CLOUD_DIR") or (ECO.parent / "cloud")) / "aws" / "template.yaml"
+# The cloud stack lives in the private coybot/cloud repo; skip without a checkout of it.
+pytestmark = pytest.mark.skipif(not TEMPLATE.exists(), reason="needs a coybot/cloud checkout next to eco (or COYBOT_CLOUD_DIR)")
 
 
 def _policy_publish_patterns():

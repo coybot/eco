@@ -11,7 +11,7 @@
 # drone_id: "drone-abc123"
 
 # Control plane: "aws" (default, AWS IoT Core + Bedrock) or "gcs" (a local
-# Ground Control Station - see eco/gcs/README.md). Same MQTT topics either
+# Ground Control Station - see docs/control-plane.md in the eco repo). Same MQTT topics either
 # way; only the transport/auth and where the LLM lives differ.
 # control_plane: "gcs"
 
@@ -23,8 +23,8 @@ region: "us-east-2"
 
 # Ground Control Station Configuration (control_plane: gcs) - the GCS prints
 # this drone's auth_token on first `POST /drones` registration (see
-# eco/gcs/README.md); paste it below. images_base_url is the GCS's own HTTP
-# API (same host:port as mqtt_host, different port - see eco/gcs/config.yaml).
+# docs/control-plane.md); paste it below. images_base_url is the GCS's own HTTP
+# API (same host:port as mqtt_host, different port - set in the GCS config).
 # gcs:
 #   mqtt_host: "192.168.1.50"        # the GCS box's LAN IP
 #   mqtt_port: 1883

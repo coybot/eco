@@ -154,5 +154,10 @@ def test_hold_waits_its_seconds(clock):
 def test_the_planner_is_told_about_both():
     assert "hold" in mission_vocab.PHASE_SCHEMAS
     assert "time_limit_s" in mission_vocab.render_phase_prompt_section()
-    prompt = (Path(__file__).resolve().parents[3] / "aws" / "src" / "conversations.py").read_text()
+    import os
+    cloud = Path(os.environ.get("COYBOT_CLOUD_DIR") or (Path(__file__).resolve().parents[3].parent / "cloud"))
+    src = cloud / "aws" / "src" / "conversations.py"
+    if not src.exists():
+        pytest.skip("needs a coybot/cloud checkout next to eco (or COYBOT_CLOUD_DIR)")
+    prompt = src.read_text()
     assert '"time_limit_s": 60' in prompt and '"type": "hold"' in prompt

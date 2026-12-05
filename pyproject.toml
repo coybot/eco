@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "coybot-platform"
 version = "0.1.0"
-description = "Open drone autonomy platform: on-device flight stack, ground control station, and control-plane logic."
+description = "Coybot drone SDK: the on-device flight stack, perception and reasoning for the drone-api daemon."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -59,31 +59,23 @@ dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "ruff>=0.4",
-    "Pillow>=10.0",  # drone/sim/tests/test_pixel_axis.py, drone/sim/tools/fetch_*.py
-    "scipy>=1.11",   # delivery and docking sims, shore and sea bakes
+    "Pillow>=10.0",  # photo_meta and media_recorder tests
 ]
 
 [project.urls]
-Repository = "https://github.com/coybot-autonomy/coybot-platform"
-Issues = "https://github.com/coybot-autonomy/coybot-platform/issues"
+Repository = "https://github.com/coybot/eco"
+Issues = "https://github.com/coybot/eco/issues"
 
 [project.scripts]
 coybot-arm-disarm = "drone.common.arm_disarm:main"
 coybot-motor-test = "drone.common.motor_test:main"
 
 [tool.hatch.build.targets.wheel]
-# Multiple top-level packages in one wheel, deliberately NOT nested under a
-# single wrapper directory -- drone/ and aws/src/ stay browsable at repo root
-# rather than hidden under src/coybot/. gcs/ is a standalone application
-# directory (flat imports, run via `cd gcs && python3 -m server`), not a
-# Python package, so it isn't listed here -- see sdist below.
-packages = ["drone", "control"]
+packages = ["drone"]
 
 [tool.hatch.build.targets.sdist]
 include = [
     "drone",
-    "control",
-    "gcs",
     "docs",
     "examples",
     "README.md",
@@ -93,7 +85,7 @@ include = [
 
 [tool.pytest.ini_options]
 minversion = "7.0"
-testpaths = ["drone/common/tests", "drone/sim/tests"]
+testpaths = ["drone/common/tests"]
 # Some tests import `eco.drone...`: resolvable with this checkout in a folder named eco (as CI does).
 pythonpath = [".."]
 python_files = ["test_*.py"]

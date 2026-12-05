@@ -22,7 +22,7 @@ enum MQTTQoSLevel {
 /// topic-wildcard matching - none of which changed) works identically
 /// whether the transport is AWS IoT Core (cloud, AWSIoTMQTTClient.swift) or a
 /// local Ground Control Station's mosquitto broker (CocoaMQTTClient.swift,
-/// GCS mode - see eco/gcs/README.md). MQTTService picks the implementation
+/// GCS mode - see docs/control-plane.md in the eco repo). MQTTService picks the implementation
 /// based on GCSSettings.shared.controlPlane.
 protocol MQTTClientProtocol: AnyObject {
     var onStatusChange: ((MQTTConnectionState) -> Void)? { get set }

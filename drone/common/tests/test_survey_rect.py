@@ -11,6 +11,7 @@ Run: cd eco && python3 -m pytest drone/common/tests/test_survey_rect.py -v
 """
 
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -23,7 +24,7 @@ import reasoning_loop as rl  # noqa: E402
 import search_patterns  # noqa: E402
 from vehicle_class import get_class  # noqa: E402
 
-AWS_SRC = Path(__file__).resolve().parents[3] / "aws" / "src" / "conversations.py"
+AWS_SRC = Path(os.environ.get("COYBOT_CLOUD_DIR") or (Path(__file__).resolve().parents[3].parent / "cloud")) / "aws" / "src" / "conversations.py"
 
 
 @pytest.fixture(autouse=True)
@@ -201,6 +202,8 @@ def test_the_battery_budget_prices_the_survey():
 def test_the_planner_is_told_to_use_it_for_area_photos():
     assert "survey_rect" in mission_vocab.PHASE_SCHEMAS
     assert rl.MissionLoop._PHASE_DISPATCH["survey_rect"] == "_exec_survey_rect"
+    if not AWS_SRC.exists():
+        pytest.skip("needs a coybot/cloud checkout next to eco (or COYBOT_CLOUD_DIR)")
     prompt = AWS_SRC.read_text()
     assert '"type": "survey_rect"' in prompt
     assert "photograph every square meter" in prompt

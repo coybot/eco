@@ -1,6 +1,6 @@
 """
 Mission vocabulary — single source of truth for the phase-type and VLM-action
-vocabulary shared between the cloud mission planner (aws/src/conversations.py)
+vocabulary shared between the cloud mission planner
 and the on-device dispatcher (reasoning_loop.py).
 
 Why this exists: before this module, the typed-phase list was hand-duplicated
@@ -12,7 +12,7 @@ phases as generic "objective/success" text without knowing what the on-device
 loop can actually do (orbit, search, remember, ask). See the fixed-wing
 autonomy plan's "change B".
 
-Deployment topology note: the cloud planner (AWS Lambda, aws/src/) and the
+Deployment topology note: the cloud planner (AWS Lambda) and the
 on-device dispatcher (drone/common/) are genuinely separate deployables with
 no shared Python import path (see eco/CLAUDE.md's "Three targets, two deploy
 steps") — Lambda cannot `import mission_vocab` at runtime. So this module is

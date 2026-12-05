@@ -2121,7 +2121,7 @@ def _dist_home_m(lat, lon):
 
 
 # The fields of battery.BatteryConfig the cloud planner costs a mission with
-# (aws/src/planning.Platform) - the same numbers this aircraft's own governor
+# (the cloud planner's platform table) - the same numbers this aircraft's own governor
 # flies by, so the plan and the aircraft agree on what a mission costs.
 _ENERGY_MODEL_KEYS = ("hover_pct_per_min", "cruise_mult", "climb_mult", "descend_mult",
                       "cruise_speed_mps", "climb_rate_mps", "descent_rate_mps",
@@ -3261,10 +3261,10 @@ def upload_photo(local_path, conversation_id):
     """
     Upload a photo and return its public URL - to S3 (control_plane: aws,
     default) or to a local Ground Control Station's HTTP API
-    (control_plane: gcs, see eco/gcs/README.md).
+    (control_plane: gcs, see docs/control-plane.md in the eco repo).
 
     Thin wrapper over upload_media. Kept with this exact name and signature
-    because it is named in aws/src/handler.py's system prompts and therefore
+    because it is named in the cloud planner's system prompts and therefore
     appears verbatim in LLM-generated code.
 
     Args:
@@ -3483,7 +3483,7 @@ def _upload_media_s3(local_path, s3_key, content_type='image/jpeg'):
 
 
 def _upload_media_gcs(local_path, image_key, gcs_config, content_type='image/jpeg'):
-    """HTTP PUT to the GCS's own /images/{key} route (gcs/http_api.py),
+    """HTTP PUT to the GCS's own /images/{key} route,
     authenticated with this drone's own pairing token - the GCS-mode
     counterpart of _upload_media_s3's IoT-role-credentialed S3 upload."""
     try:

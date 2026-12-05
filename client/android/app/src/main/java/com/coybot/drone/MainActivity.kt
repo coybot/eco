@@ -336,7 +336,7 @@ private class TokenStore(context: Context) {
 // Ground Control Station settings
 // ============================================================
 // Which control plane the app talks to: AWS (cloud, the unchanged default)
-// or a local Ground Control Station (see eco/gcs/README.md) - a PC, Mac, or
+// or a local Ground Control Station (see docs/control-plane.md in the eco repo) - a PC, Mac, or
 // NVIDIA Thor on the same network running its own models instead of Bedrock.
 enum class ControlPlane { CLOUD, GCS }
 
@@ -368,7 +368,7 @@ class GCSSettings(context: Context) {
         get() = prefs.getString("host", "") ?: ""
         set(v) = prefs.edit().putString("host", v).apply()
 
-    /** The GCS's HTTP API port (gcs/config.yaml's http.port, default 8080). */
+    /** The GCS's HTTP API port (the GCS's http.port setting, default 8080). */
     var httpPort: Int
         get() = prefs.getInt("http_port", 8080)
         set(v) = prefs.edit().putInt("http_port", v).apply()
@@ -2275,7 +2275,7 @@ fun SettingsScreen(state: UiState, vm: DroneViewModel) {
 // Ground Control Station card (control-plane switch)
 // ============================================================
 // Lets the operator switch between AWS (cloud, the default) and a local
-// Ground Control Station (see eco/gcs/README.md) - a PC, Mac, or NVIDIA Thor
+// Ground Control Station (see docs/control-plane.md in the eco repo) - a PC, Mac, or NVIDIA Thor
 // on the same network. No AWS account or internet connection needed in GCS mode.
 @Composable
 private fun GroundControlStationCard(vm: DroneViewModel) {

@@ -38,13 +38,3 @@ calls you'd run on real hardware — the only thing that changes is the
 Everything downstream (arm, takeoff, velocity commands, telemetry) is
 pymavlink under the hood and is transport-agnostic.
 
-## See it exercised against the L5 benchmark too
-
-`drone/sim/sitl_l5.py` flies the classical L5 reactive controller (not this
-example's raw SDK calls) through the same real ArduPilot SITL, on both
-ArduCopter and ArduRover — see [`docs/l5-benchmark.md`](../../docs/l5-benchmark.md).
-
-## Next step
-
-For a perception-in-the-loop sim with cameras, ROS 2, and Nav2, see
-[`docs/isaac-sim.md`](../../docs/isaac-sim.md).

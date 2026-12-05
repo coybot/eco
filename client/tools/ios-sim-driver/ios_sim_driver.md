@@ -1,8 +1,9 @@
 # Driving the real iOS Simulator (Mac side)
 
-This is the **true UI verification** path. Isaac + the director + `app_client.py`
-run on **Hoopoe**; the iOS Simulator runs **here on the Mac**. Both reach the same
-AWS dev stack — there is no direct Mac↔Hoopoe link, so timing is coordinated through
+This is the **true UI verification** path. The sim drones and `app_client.py` run
+on a Linux sim host (the Coybot simulator, not in this repo); the iOS Simulator runs
+**here on the Mac**. Both reach the same
+AWS dev stack — there is no direct Mac-to-sim-host link, so timing is coordinated through
 the cloud (the drones are Online in the registry; the app sees them like any user).
 
 The headless `app_client.py` is enough for CI. Use this only when you want to confirm
@@ -12,12 +13,12 @@ the *actual app UI* renders the received picture/video.
 - Xcode + an iOS Simulator runtime installed.
 - The DroneOperator project at
   `eco/client/ios/DroneOperator/DroneOperator.xcodeproj` (signing team set once).
-- The sim drones already launched on Hoopoe and **Online** for the signed-in user
-  (the director handles spawn + registry; sign into the app as that same user).
+- The sim drones already launched on the sim host and **Online** for the signed-in user
+  (sign into the app as that same user).
 
 ## One-shot run
 ```bash
-eco/sim/mobile/drive_ios_sim.sh \
+eco/client/tools/ios-sim-driver/drive_ios_sim.sh \
   --drone-id sim-quadcopter-001 \
   --message "search for a chair and send a picture"
 ```
@@ -39,4 +40,4 @@ What the script does:
 - Auth: sign in once interactively (Sign in with Apple / Google) so the Cognito
   session is cached in the simulator; subsequent runs reuse it.
 - This path verifies rendering only — the contract itself is already asserted by
-  `app_client.py` on Hoopoe.
+  `app_client.py` on the sim host.

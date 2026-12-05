@@ -3,7 +3,7 @@ and the no-fly zones it must stay out of, enforced at the backend's goto() -
 the one call every move the mission loop makes goes through, typed phases and
 the vision model's own decisions alike.
 
-The planner already routes every leg it can check (aws/src/planning.py); this
+The planner already routes every leg it can check (in the cloud); this
 is the backstop for what it cannot: an open-ended search phase deciding where
 to go next. Pure stdlib, so it installs flat next to reasoning_loop.py.
 

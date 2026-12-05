@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Drive the real iOS Simulator against sim drones that are already Online in the
 # cloud (or, for phrover, against a mock chassis). Mac-only (the iOS Simulator does
-# not run on Linux/Hoopoe). See ios_sim_driver.md for the full picture, and
-# eco/e2e/README.md for the unified 4-type entry point (eco/e2e/run_phone.sh calls
+# not run on Linux). See ios_sim_driver.md for the full picture, and
+# the simulator repo's e2e harness for the unified 4-type entry point (run_phone.sh calls
 # this script).
 set -euo pipefail
 
@@ -30,11 +30,11 @@ case "$APP" in
   *) echo "--app must be DroneOperator or PhroverOperator (got: $APP)" >&2; exit 2;;
 esac
 # PhroverOperator lives in the public coybot-sdk repo (sibling of eco), not eco/client/ios —
-# see eco/e2e/README.md. Assumes both repos are checked out side by side.
+# Assumes both repos are checked out side by side.
 if [[ "$APP" == "PhroverOperator" ]]; then
-  PROJ="$(cd "$SCRIPT_DIR/../../../sdk/examples/PhroverOperator" && pwd)"
+  PROJ="$(cd "$SCRIPT_DIR/../../../../sdk/examples/PhroverOperator" && pwd)"
 else
-  PROJ="$(cd "$SCRIPT_DIR/../../client/ios/$APP" && pwd)"
+  PROJ="$(cd "$SCRIPT_DIR/../../ios/$APP" && pwd)"
 fi
 SCHEME="$APP"
 UITEST_TARGET="${APP}UITests"

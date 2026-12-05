@@ -12,7 +12,7 @@ signature, so daemon.py's on_command/on_chat_command/on_video_command/etc.
 run completely unmodified against either transport.
 
 Used when config.yaml has `control_plane: gcs` - talks to a local Ground
-Control Station's mosquitto broker (see gcs/README.md) over plain TCP or TLS
+Control Station's mosquitto broker (see docs/control-plane.md) over plain TCP or TLS
 with username/password auth, instead of AWS IoT Core over mTLS with device
 certs. Same topics either way.
 

@@ -1,4 +1,4 @@
-# Backend URLs for your deployed SAM stack (aws/template.yaml).
+# Backend URLs for your deployed SAM stack .
 # Copy to config.stack-dev.yaml (gitignored) and fill in with your own stack's
 # outputs (`sam deploy` prints these, or `aws cloudformation describe-stacks`).
 # Merged into ~/drone-api/config.yaml on install when MERGE_STACK_CONFIG is not 0.
