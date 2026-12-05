@@ -3117,8 +3117,16 @@ class MissionLoop:
 
         alt = float(action.alt_m) if action.alt_m is not None else None
         self._report_progress(f"Following {target}")
+        # Optional EdgeTAM follow-me sidecar (config follow.sot_sidecar, off by default):
+        # once the lock is on a detection, the sidecar's box replaces the detector's.
+        source = None
+        try:
+            from follow_sot_client import SotObservationSource, load_sot_config
+            source = SotObservationSource.from_config(backend, target, load_sot_config())
+        except Exception as e:
+            print(f"follow: SOT sidecar unavailable ({e}); using the detector")
         executor = FollowExecutor(backend, self.vehicle_class, target,
-                                  seed=seed, altitude=alt)
+                                  seed=seed, altitude=alt, observation_source=source)
         try:
             left = self._time_left()
             leg = self.FOLLOW_LEG_SECONDS if left is None else max(1.0, min(self.FOLLOW_LEG_SECONDS, left))

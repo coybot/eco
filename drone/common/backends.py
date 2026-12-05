@@ -41,6 +41,9 @@ class Detection:
     # Set on detections of another aircraft — the only channel a comms-denied
     # formation has for learning anything about a teammate.
     peer_id: Optional[str] = None
+    # Multi-object tracker identity (perception.tracking on). Stable across frames for
+    # as long as the tracker holds the object; None when tracking is off.
+    track_id: Optional[int] = None
 
 
 class Backend(Protocol):
@@ -179,10 +182,12 @@ class HardwareBackend:
                 pass
         return None
 
-    def detect(self) -> list:
+    def detect(self, frame=None) -> list:
+        """Detections on `frame`, or on a freshly captured one when it is None."""
         if self._perception is None:
             return []
-        frame = self.capture_frame()
+        if frame is None:
+            frame = self.capture_frame()
         if frame is None:
             return []
         pose = self.get_pose()
@@ -198,8 +203,23 @@ class HardwareBackend:
                 range_m=d.distance_m,
                 bearing_rad=bearing,
                 world_xyz=world_from_range_bearing(pose, d.distance_m, bearing),
+                track_id=getattr(d, 'track_id', None),
             ))
         return out
+
+    def ground_bbox(self, label: str, score: float, bbox: tuple,
+                    frame_shape: tuple) -> Optional[Detection]:
+        """A pixel box from some other source (the follow-me single-object tracker)
+        grounded exactly the way detect() grounds a detector box: range from apparent
+        size, bearing from the box centre, world point from the current pose."""
+        if self._perception is None:
+            return None
+        est = self._perception.distance_estimator
+        distance_m = est.estimate(label, bbox, frame_shape)
+        bearing = math.radians(-est.estimate_direction(bbox, frame_shape[1]))
+        return Detection(label=label, score=score, bbox=tuple(bbox), range_m=distance_m,
+                         bearing_rad=bearing,
+                         world_xyz=world_from_range_bearing(self.get_pose(), distance_m, bearing))
 
     def get_pose(self) -> Optional[Tuple[float, float, float, float]]:
         if self._is_fixedwing():
@@ -255,7 +275,12 @@ class HardwareBackend:
         # call doesn't crash on a quad-only rig.
         if self._sdk is not None and hasattr(self._sdk, "set_velocity"):
             try:
-                self._sdk.set_velocity(airspeed, 0.0, climb)
+                # set_velocity takes vz DOWN (body NED); climb here is up-positive,
+                # as in SimBackend and every caller (follow.py's _climb_for). Passing it
+                # through unchanged sent an aircraft below its follow altitude further
+                # down. yaw_rate is still dropped: set_velocity's setpoint masks out yaw
+                # and yaw rate, so turning needs a new drone_sdk primitive (not here).
+                self._sdk.set_velocity(airspeed, 0.0, -climb)
             except Exception:
                 pass
 

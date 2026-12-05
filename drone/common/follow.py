@@ -68,6 +68,10 @@ class TargetObservation:
     label: str
     confidence: float
     world_xy: Point
+    # Identity from a multi-object tracker (perception.tracking) or the follow-me
+    # single-object tracker. When present, it is what keeps the lock on the same object.
+    track_id: Optional[int] = None
+    bbox: Optional[tuple] = None     # pixel box, when the source has one
 
 
 # --------------------------------------------------------------------------- policy
@@ -326,6 +330,11 @@ class TargetTracker:
         self.track: Optional[TargetTrack] = None
         self.state = "idle"   # idle | acquiring | tracking | coasting | lost
         self.unverified_reacquisitions = 0
+        # Identity of the object under the lock, as the detection source names it
+        # (a multi-object tracker's track_id). None when the source gives no ids.
+        self.source_track_id: Optional[int] = None
+        self.source_id_changes = 0       # times the lock moved to a different source id
+        self.last_observation: Optional[TargetObservation] = None
         self._seed: Optional[Point] = None
         self._next_id = 1
         self._last_observed_at: Optional[float] = None
@@ -336,6 +345,9 @@ class TargetTracker:
         self.track = None
         self._last_observed_at = None
         self.unverified_reacquisitions = 0
+        self.source_track_id = None
+        self.source_id_changes = 0
+        self.last_observation = None
         self.state = "acquiring"
 
     def release(self) -> None:
@@ -343,6 +355,8 @@ class TargetTracker:
         self._seed = None
         self.track = None
         self._last_observed_at = None
+        self.source_track_id = None
+        self.last_observation = None
         self.state = "idle"
 
     def seconds_since_seen(self, now: Optional[float] = None) -> Optional[float]:
@@ -367,12 +381,23 @@ class TargetTracker:
                                          confidence=picked.confidence)
                 self._next_id += 1
                 self._last_observed_at = now
+                self.source_track_id = picked.track_id
+                self.last_observation = picked
                 self.state = "tracking"
             return self.track
 
         unseen_for = now - (self._last_observed_at
                             if self._last_observed_at is not None else self.track.last_seen_at)
         predicted = self.track.predicted_position(unseen_for)
+
+        # The source's own identity wins over the position gate: a tracker that has held
+        # this object frame to frame knows it is the same one even when the monocular
+        # range estimate jumps outside the gate.
+        if self.source_track_id is not None:
+            same = [o for o in candidates if o.track_id == self.source_track_id]
+            if same:
+                self._apply(max(same, key=lambda o: o.confidence), now, unseen_for)
+                return self.track
 
         gated = _nearest(predicted, candidates, p.association_radius)
         if gated is not None:
@@ -420,7 +445,28 @@ class TargetTracker:
         old.last_seen_at = now
         old.confidence = obs.confidence
         self._last_observed_at = now
+        if obs.track_id is not None and obs.track_id != self.source_track_id:
+            if self.source_track_id is not None:
+                self.source_id_changes += 1
+            self.source_track_id = obs.track_id
+        self.last_observation = obs
         self.state = "tracking"
+
+
+def observations_from_detections(detections) -> list:
+    """backend Detection objects -> TargetObservations (world-grounded ones only)."""
+    out = []
+    for d in detections:
+        world = getattr(d, "world_xyz", None)
+        if world is None or len(world) < 2:
+            continue
+        tid = getattr(d, "track_id", None)
+        out.append(TargetObservation(label=getattr(d, "label", ""),
+                                     confidence=float(getattr(d, "score", 0.0) or 0.0),
+                                     world_xy=(float(world[0]), float(world[1])),
+                                     track_id=None if tid is None else int(tid),
+                                     bbox=getattr(d, "bbox", None)))
+    return out
 
 
 def labels_match(query: str, label: str) -> bool:
@@ -469,7 +515,8 @@ class FollowExecutor:
                  standoff: Optional[float] = None,
                  altitude: Optional[float] = None,
                  params: Optional[FollowParams] = None,
-                 tracker: Optional[TargetTracker] = None):
+                 tracker: Optional[TargetTracker] = None,
+                 observation_source=None):
         self.backend = backend
         self.vc = vehicle_class
         self.params = params or FollowParams.for_vehicle(vehicle_class, standoff, altitude)
@@ -477,6 +524,10 @@ class FollowExecutor:
         self.tracker = tracker or TargetTracker(TrackerParams.for_vehicle(vehicle_class))
         self.tracker.lock(query, seed)
         self.query = query
+        # Optional replacement for backend.detect() as the source of sightings, e.g. the
+        # EdgeTAM follow-me sidecar (follow_sot_client.SotObservationSource). It is
+        # called as source.observe(executor) and told source.after_update(executor).
+        self.observation_source = observation_source
         self.samples: list = []          # (t, range_to_target) for scoring
         self.last_output: Optional[FollowOutput] = None
 
@@ -488,7 +539,13 @@ class FollowExecutor:
             return "no_pose"
         x, y, z, yaw = pose
 
-        self.tracker.update(self._observations(), now=now)
+        if self.observation_source is not None:
+            observations = self.observation_source.observe(self)
+        else:
+            observations = self._observations()
+        self.tracker.update(observations, now=now)
+        if self.observation_source is not None:
+            self.observation_source.after_update(self)
         track = self.tracker.track
         if track is None:
             self._command_hold(z)
@@ -538,12 +595,18 @@ class FollowExecutor:
             "max_range": max(ranges) if ranges else None,
             "track_id": self.tracker.track.id if self.tracker.track else None,
             "unverified_reacquisitions": self.tracker.unverified_reacquisitions,
+            "source_id_changes": self.tracker.source_id_changes,
             "final_state": states[-1] if states else self.tracker.state,
             "lost_ticks": sum(1 for s in states if s == "lost"),
         }
 
     def stop(self) -> None:
         self.tracker.release()
+        if self.observation_source is not None:
+            try:
+                self.observation_source.close()
+            except Exception:
+                pass
         self._command_hold(None)
         # Always recentre: a sensor left cocked silently points every later detection and
         # unprojection the wrong way, long after the follow ended.
@@ -559,16 +622,9 @@ class FollowExecutor:
             pass
 
     # -- internals ---------------------------------------------------------
-    def _observations(self) -> list:
-        out = []
-        for d in self.backend.detect():
-            world = getattr(d, "world_xyz", None)
-            if world is None or len(world) < 2:
-                continue
-            out.append(TargetObservation(label=getattr(d, "label", ""),
-                                         confidence=float(getattr(d, "score", 0.0) or 0.0),
-                                         world_xy=(float(world[0]), float(world[1]))))
-        return out
+    def _observations(self, detections=None) -> list:
+        return observations_from_detections(
+            self.backend.detect() if detections is None else detections)
 
     def _climb_for(self, z: Optional[float]) -> float:
         if z is None or self.params.follow_altitude <= 0:
