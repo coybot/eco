@@ -124,3 +124,83 @@ def min_dist_to_boxes(x, y, z, boxes):
         ddz = max(abs(z - b.cz) - b.hz, 0.0)
         best = min(best, math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz))
     return best
+
+
+# --------------------------------------------------------------------------- depth images
+# Camera optical frame (x right, y down, z forward) -> body FLU (x fwd, y left, z up).
+_CAM_TO_BODY = np.array([[0.0, 0.0, 1.0],
+                         [-1.0, 0.0, 0.0],
+                         [0.0, -1.0, 0.0]])
+
+# A D435i depth stream at its full 87 x 58 deg FOV (848 x 480), rendered at a quarter
+# of that resolution: 212 x 120, square pixels, so ~87 x 56.5 deg.
+D435I_W, D435I_H = 212, 120
+D435I_FX = (D435I_W / 2.0) / math.tan(math.radians(87.0) / 2.0)
+
+
+def body_rotation(yaw, pitch=0.0, roll=0.0):
+    """R_wb for ENU world / FLU body: Rz(yaw) @ Ry(-pitch) @ Rx(roll) (pitch nose-up +)."""
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cp, sp = math.cos(-pitch), math.sin(-pitch)
+    cr, sr = math.cos(roll), math.sin(roll)
+    rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+    ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]])
+    return rz @ ry @ rx
+
+
+def depth_image(pos, r_wb, boxes, width=D435I_W, height=D435I_H, fx=D435I_FX, fy=None,
+                cx=None, cy=None, mount_pitch=0.0, max_range=DEPTH_MAX, ground_z=0.0,
+                noise_std=0.0, noise_k=0.0, dropout=0.0, rng=None):
+    """Ray-cast a pinhole depth IMAGE: planar z-depth (H, W) float32 metres, 0 = no return.
+
+    ``pos`` world ENU (3,), ``r_wb`` body->world rotation (see body_rotation), camera
+    looking along body-forward pitched by ``mount_pitch`` rad (nose-up +; -pi/2 = down).
+    Obstacles are the AABBs plus an infinite ground plane at ``ground_z`` (None: no
+    ground). Hits farther than ``max_range`` along the ray are no return, as are rays
+    that hit nothing. Noise, when ``rng`` is given: Gaussian with std
+    ``noise_std + noise_k * z**2`` (stereo error grows with z^2), and a ``dropout``
+    fraction of pixels set to 0 (no return).
+    """
+    fy = fx if fy is None else fy
+    cx = width / 2.0 if cx is None else cx
+    cy = height / 2.0 if cy is None else cy
+    u = (np.arange(width) + 0.5 - cx) / fx
+    v = (np.arange(height) + 0.5 - cy) / fy
+    uu, vv = np.meshgrid(u, v)
+    dc = np.stack([uu.ravel(), vv.ravel(), np.ones(uu.size)], 1)     # cam dirs, z = 1
+    cp, sp = math.cos(mount_pitch), math.sin(mount_pitch)
+    r_mount = np.array([[cp, 0.0, -sp], [0.0, 1.0, 0.0], [sp, 0.0, cp]])  # about body left
+    r_wc = np.asarray(r_wb, dtype=np.float64) @ r_mount @ _CAM_TO_BODY
+    # world dirs (t along them = z-depth); written out, not dc @ r_wc.T, which trips
+    # spurious FP warnings in some numpy/BLAS builds
+    d = dc[:, 0:1] * r_wc[:, 0] + dc[:, 1:2] * r_wc[:, 1] + dc[:, 2:3] * r_wc[:, 2]
+    o = np.asarray(pos, dtype=np.float64).reshape(3)
+    t = np.full(d.shape[0], np.inf)
+    if boxes:
+        lo = np.array([b.lo for b in boxes], dtype=np.float64)
+        hi = np.array([b.hi for b in boxes], dtype=np.float64)
+        eps = 1e-12
+        dd = np.where(np.abs(d) < eps, eps, d)
+        inv = 1.0 / dd
+        for k in range(len(boxes)):
+            t1 = (lo[k] - o) * inv
+            t2 = (hi[k] - o) * inv
+            tmn = np.minimum(t1, t2).max(axis=1)
+            tmx = np.maximum(t1, t2).min(axis=1)
+            hit = (tmx >= tmn) & (tmx >= 0)
+            tk = np.where(hit, np.maximum(tmn, 0.0), np.inf)
+            t = np.minimum(t, tk)
+    if ground_z is not None:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            tg = (ground_z - o[2]) / d[:, 2]
+        t = np.minimum(t, np.where((d[:, 2] < 0) & (tg >= 0), tg, np.inf))
+    rng_len = t * np.linalg.norm(d, axis=1)
+    z = np.where(np.isfinite(t) & (rng_len <= max_range), t, 0.0)
+    if rng is not None and (noise_std > 0 or noise_k > 0 or dropout > 0):
+        hitm = z > 0
+        z = np.where(hitm, z + rng.normal(0.0, 1.0, z.size) * (noise_std + noise_k * z * z), 0.0)
+        z = np.where(z > 0, z, 0.0)
+        if dropout > 0:
+            z = np.where(rng.random(z.size) < dropout, 0.0, z)
+    return z.reshape(height, width).astype(np.float32)
