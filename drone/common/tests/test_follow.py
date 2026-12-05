@@ -214,6 +214,99 @@ def test_declared_lost_after_the_coast_window():
     assert tracker.track is not None, "last known position is kept so a search can aim at it"
 
 
+# --------------------------------------------------------------- track ids (mot_tracker)
+def _tobs(x, y, tid, confidence=0.9, label="person"):
+    return TargetObservation(label=label, confidence=confidence, world_xy=(x, y), track_id=tid)
+
+
+def test_track_id_keeps_the_lock_when_the_range_estimate_jumps():
+    """Monocular range from box size jumps metres when a person bends or turns; the
+    multi-object tracker still knows it is the same box. Follow the id, not the gate."""
+    tracker = TargetTracker()
+    tracker.lock("person")
+    tracker.update([_tobs(3.0, 0.0, 7)], now=T0)
+    assert tracker.source_track_id == 7
+    # same object, range estimate jumped 2.5 m (outside the 0.8 m gate); a different
+    # tracked person stands inside the gate
+    tracker.update([_tobs(3.0, 2.5, 7), _tobs(3.0, 0.3, 9)], now=T0 + 0.1)
+    assert tracker.track.position[1] > 1.0, "lock should stay on track 7"
+    assert tracker.source_track_id == 7 and tracker.source_id_changes == 0
+    assert tracker.unverified_reacquisitions == 0
+
+
+def test_lock_moves_to_a_new_id_only_through_the_old_rules_and_counts_it():
+    tracker = TargetTracker()
+    tracker.lock("person")
+    tracker.update([_tobs(3.0, 0.0, 7)], now=T0)
+    # track 7 is gone (tracker dropped it); a new id appears where 7 was: gate accepts it
+    tracker.update([_tobs(3.1, 0.0, 12)], now=T0 + 0.2)
+    assert tracker.source_track_id == 12 and tracker.source_id_changes == 1
+    # a different id far outside the gate while the lock is fresh: not adopted
+    tracker.update([_tobs(3.0, 4.0, 13)], now=T0 + 0.4)
+    assert tracker.source_track_id == 12 and tracker.state == "coasting"
+
+
+def test_observations_carry_track_ids_from_backend_detections():
+    from follow import FollowExecutor, observations_from_detections
+    from backends import Detection
+
+    dets = [Detection(label="person", score=0.8, bbox=(1, 2, 3, 4), world_xyz=(1.0, 2.0, 0.0), track_id=5),
+            Detection(label="car", score=0.7, world_xyz=None, track_id=6)]
+    obs = observations_from_detections(dets)
+    assert len(obs) == 1 and obs[0].track_id == 5 and obs[0].bbox == (1, 2, 3, 4)
+
+    class _Backend:
+        def __init__(self):
+            self.driven = []
+
+        def get_pose(self):
+            return (0.0, 0.0, 10.0, 0.0)
+
+        def detect(self):
+            return dets
+
+        def drive(self, *a):
+            self.driven.append(a)
+
+    class _Source:
+        def __init__(self):
+            self.calls = []
+
+        def observe(self, ex):
+            self.calls.append("observe")
+            return [_tobs(4.0, 0.0, 42)]
+
+        def after_update(self, ex):
+            self.calls.append(("after", ex.tracker.source_track_id))
+
+        def close(self):
+            self.calls.append("close")
+
+    src = _Source()
+    ex = FollowExecutor(_Backend(), get_class("quadcopter"), "person", observation_source=src)
+    ex.step(now=T0)
+    ex.stop()
+    assert src.calls == ["observe", ("after", 42), "close"]
+
+
+def test_hardware_backend_climb_is_sent_as_down_velocity():
+    """drone_sdk.set_velocity takes vz DOWN; climb is up-positive. Before the fix an
+    aircraft below its follow altitude was told to descend."""
+    from backends import HardwareBackend
+
+    class _Sdk:
+        def __init__(self):
+            self.sent = []
+
+        def set_velocity(self, vx, vy, vz):
+            self.sent.append((vx, vy, vz))
+
+    sdk = _Sdk()
+    hb = HardwareBackend(drone_sdk=sdk)
+    hb.drive(1.5, 0.3, climb=2.0)
+    assert sdk.sent == [(1.5, 0.0, -2.0)]
+
+
 def test_gate_scales_to_the_vehicle_world():
     # An 0.8 m gate that suits a rover indoors would reject every real fixed-wing sighting.
     assert TrackerParams.for_vehicle(get_class("fixedwing")).association_radius > \
