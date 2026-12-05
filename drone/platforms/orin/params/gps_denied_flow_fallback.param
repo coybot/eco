@@ -39,7 +39,9 @@ EK3_SRC2_VELXY 5
 # height. (2 = RangeFinder is height above whatever is underneath, which steps at
 # every obstacle; the EKF already uses the rangefinder for flow's terrain height.)
 EK3_SRC2_POSZ 1
-# EK3_SRC2_VELZ: 0 = None - flow has no vertical velocity [SRC :87]
+# EK3_SRC2_VELZ: 0 = None - flow has no vertical velocity [SRC :87]. Set 1 (the VIO,
+# gps_denied_extnav.param) has VELZ 0 too, so no set fuses the VIO's vertical velocity
+# (bar (c7): it let a bad tracker drag the EKF height into the ground).
 EK3_SRC2_VELZ 0
 # EK3_SRC2_YAW: 1 = Compass [SRC :94]. ExternalNav yaw is gone when the VIO is,
 # which is why this set exists. Expect a heading reset to the compass at the switch;

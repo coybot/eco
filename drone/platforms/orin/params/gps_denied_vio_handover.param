@@ -39,7 +39,9 @@ EK3_SRC1_YAW 1
 EK3_SRC2_POSXY 6
 EK3_SRC2_VELXY 6
 EK3_SRC2_POSZ 1
-EK3_SRC2_VELZ 6
+# EK3_SRC2_VELZ 0 = None, as set 1 of gps_denied_extnav.param: the VIO's vertical
+# velocity is not fused, so a bad tracker cannot drag the EKF height (bar (c7)).
+EK3_SRC2_VELZ 0
 # EK3_SRC2_YAW 6 = ExternalNav. At the switch the EKF takes the VIO's heading.
 # vio_handover first rotates the VIO's world onto the EKF's heading
 # (VioBridge.set_anchor), because the MAVLink VISO backend aligns position only
