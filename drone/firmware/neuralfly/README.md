@@ -11,6 +11,13 @@ paper. It does not copy the authors' code, which is licensed for personal or edu
   2. Run `logs_to_npz.py`.
   3. Run `train_daiml.py`.
 
+## Licence
+
+- `ardupilot-patches/` modifies ArduPilot. ArduPilot is GPL-3.0, so these patches are GPL-3.0 too, not Apache-2.0
+  like the rest of this repository. Firmware built with them is GPL-3.0.
+- `rust/` (the `neuralfly` crate), `python/`, `scripts/` and `sitl/` are Apache-2.0, as is the rest of this
+  repository. Apache-2.0 code can be linked into GPL-3.0 firmware.
+
 ## How it works
 
 ```
