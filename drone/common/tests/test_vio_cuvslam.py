@@ -137,3 +137,23 @@ def test_imu_noise_from_config_rejects_typos():
     assert n.gyroscope_noise_density == 1e-3 and n.accelerometer_random_walk == 3.0e-3
     with pytest.raises(ValueError):
         vc.ImuNoise.from_dict({'gyro_noise': 1e-3})
+
+
+def test_hover_leveller_ignores_vibration_but_not_turning():
+    # after a restart in flight: rotor vibration gives a big gyro spread (SITL: ~1.85 rad/s std)
+    def hover(turn=0.0, seed=3):
+        rng = np.random.default_rng(seed)
+        return [vc.ImuSample(i * 5_000_000, np.array([0.0, 0.0, turn]) + rng.normal(0, 1.85, 3),
+                             np.array([0.05, -9.81, 0.02]) + rng.normal(0, 0.3, 3)) for i in range(220)]
+    strict = vc.Leveller()
+    hl = vc.Leveller(window_s=1.0, max_gyro_std=math.inf, max_gyro_mean=0.25, max_accel_dev=0.6, max_accel_std=1.5)
+    for s in hover():
+        strict.add(s)
+        hl.add(s)
+    assert strict.gravity_imu() is None
+    g = hl.gravity_imu()
+    assert g is not None and math.degrees(math.acos(float(g @ np.array([0, 1.0, 0])))) < 1.0
+    hl = vc.Leveller(window_s=1.0, max_gyro_std=math.inf, max_gyro_mean=0.25, max_accel_dev=0.6, max_accel_std=1.5)
+    for s in hover(turn=0.5):
+        hl.add(s)
+    assert hl.gravity_imu() is None
