@@ -36,6 +36,11 @@ class FakeFc:
         self.sets = []
         self.refuse = False
         self.range_ids = []
+        self.fc_mode = 'GUIDED'
+        self.sent = []
+
+    def mode(self):
+        return self.fc_mode
 
     def range_m(self, max_age, sensor_id=None):
         self.range_ids.append(sensor_id)
@@ -358,3 +363,32 @@ def test_drone_sdk_downward_range_by_sensor_id(monkeypatch):
     assert drone_sdk.get_downward_range(sensor_id=0) == 2.50
     assert drone_sdk.get_downward_range(sensor_id=1) == 0.40
     assert drone_sdk.get_downward_range(sensor_id=2) is None
+
+
+def test_land_mode_drops_to_set_1_at_any_height_and_holds_it():
+    r = Rig()
+    r.climb_to_vio()
+    r.fc.range = 3.0                              # well above down_m
+    r.fc.fc_mode = 'LAND'
+    r.tick()
+    assert r.h.state == vh.FALLBACK and r.fc.sets[-1] == 1
+    assert any(e[1] == "source set 1 sent" and "LAND" in e[2]["why"] for e in r.h.events)
+    r.tick(100)                                   # still LAND, still high: no climb back
+    assert r.h.state == vh.FALLBACK and r.fc.sets.count(2) == 1
+    r.fc.fc_mode = 'GUIDED'                       # landing aborted: up again, new tracker
+    r.tick()
+    assert r.h.state == vh.WAIT_VIO and r.restarts == [1, 2]
+
+
+def test_land_mode_rule_can_be_turned_off_and_unknown_mode_is_ignored():
+    r = Rig(landing_modes=[])
+    r.climb_to_vio()
+    r.fc.range = 3.0
+    r.fc.fc_mode = 'LAND'
+    r.tick(5)
+    assert r.h.state == vh.VIO
+    r2 = Rig()
+    r2.climb_to_vio()
+    r2.fc.fc_mode = None                          # no fresh heartbeat
+    r2.tick(5)
+    assert r2.h.state == vh.VIO

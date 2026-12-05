@@ -164,6 +164,7 @@ vio:
                                 #   rangefinder's reading, both measured on the ground
     rangefinder_id: 0           # DISTANCE_SENSOR.id = RNGFNDn - 1; 0 = RNGFND1, the ARK
                                 #   Flow (platforms/orin/params/ark_flow_dronecan.param)
+    landing_modes: [LAND]       # FC modes that select set 1 at once, at any height
     fallback_set: 1
     vio_set: 2
     control_port: 14661         # the sidecar's control port (tracker restart), localhost

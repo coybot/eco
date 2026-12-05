@@ -26,6 +26,15 @@ after the climb (drone/sim/results/vio_cuvslam/RESULTS.md: 11.5 m error from
     flow source needs the rangefinder too, so dropping to it would not help);
     health still forces set 1.
 
+  * The FC in a landing mode (`landing_modes`, default LAND): set 1 at once,
+    at any height, sent like a health loss (no lock, no ACK), and no switch up
+    until the mode changes. Reason (SITL bars (c3), (c4), drone/sim/results/
+    vio_cuvslam/RESULTS.md): switching at 1.0 m left the EKF ~1 s of flow before
+    touchdown. Its velocity error from the VIO period, divided by the ~0.1 m
+    height above ground, gave flow innovations past the gate; EKF3 stopped
+    fusing flow, the velocity ran away, LAND leaned up to 29 deg to follow it
+    and the land detector never declared landed (no auto-disarm).
+
 Camera height = downward rangefinder reading + `rangefinder_to_camera_m`
 (the camera's height above the ground minus the rangefinder's reading, both
 measured with the aircraft on the ground; 0 if they sit level).
@@ -64,14 +73,14 @@ def _log(msg):
 class HandoverConfig:
     KEYS = ('enabled', 'up_m', 'down_m', 'settle_s', 'max_speed_diff_mps', 'fallback_set',
             'vio_set', 'rangefinder_to_camera_m', 'max_range_age_s', 'restart_tracker',
-            'control_port', 'restart_timeout_s', 'tick_s', 'rangefinder_id')
+            'control_port', 'restart_timeout_s', 'tick_s', 'rangefinder_id', 'landing_modes')
 
     def __init__(self, enabled: bool = False, up_m: float = 1.5, down_m: float = 1.0,
                  settle_s: float = 2.0, max_speed_diff_mps: float = 0.5, fallback_set: int = 1,
                  vio_set: int = 2, rangefinder_to_camera_m: float = 0.0, max_range_age_s: float = 0.5,
                  restart_tracker: bool = True, control_port: int = vb.VIO_UDP_DEFAULT_PORT + 1,
                  restart_timeout_s: float = 15.0, tick_s: float = 0.05,
-                 rangefinder_id: Optional[int] = None):
+                 rangefinder_id: Optional[int] = None, landing_modes=('LAND',)):
         if not 0.0 < down_m < up_m:
             raise ValueError("vio.handover: need 0 < down_m < up_m")
         if fallback_set not in (1, 2, 3) or vio_set not in (1, 2, 3) or fallback_set == vio_set:
@@ -91,6 +100,9 @@ class HandoverConfig:
         # newest downward reading of any. Set it when more than one rangefinder
         # faces down, or the camera height mixes sensors.
         self.rangefinder_id = None if rangefinder_id is None else int(rangefinder_id)
+        # FC modes (drone_sdk names) that select set 1 at once, at any height, and
+        # hold it: the EKF then lands on flow it has fused for the whole descent.
+        self.landing_modes = tuple(str(m).upper() for m in (landing_modes or ()))
 
     @classmethod
     def from_dict(cls, d: Optional[dict]) -> 'HandoverConfig':
@@ -139,6 +151,17 @@ class DroneSdkFc:
             self.sdk._pump(0.05)
             msg = self.sdk._fc_cached(kind, max_age=max_age)
         return msg
+
+    def mode(self, max_age: float = 3.0) -> Optional[str]:
+        """The FC's flight mode (drone_sdk's names, e.g. 'LAND'), or None if no
+        fresh heartbeat."""
+        msg = getattr(self.sdk, '_fc_heartbeat', None)
+        if msg is None or time.time() - getattr(msg, '_timestamp', 0) > max_age:
+            return None
+        try:
+            return str(self.sdk._mode_string(msg)).upper()
+        except Exception:
+            return None
 
     def range_m(self, max_age: float, sensor_id: Optional[int] = None) -> Optional[float]:
         r = self.sdk.get_downward_range(max_age_s=max_age, sensor_id=sensor_id)
@@ -211,6 +234,11 @@ class VioHandover:
         for self._lock: the tick may be blocked reading the MAVLink link."""
         if ok or self.state != VIO:
             return
+        self._send_fallback(f"VIO unhealthy: {reason}")
+
+    def _send_fallback(self, why: str):
+        """Leave the VIO without waiting for drone_sdk's link lock or an ACK; the
+        tick confirms the set with an ACKed command later."""
         self.state = FALLBACK
         self.switches['to_fallback'] += 1
         self._healthy_since = self._speed_ok_since = None
@@ -218,7 +246,7 @@ class VioHandover:
         self.on_set = 0                  # sent, not acknowledged: the tick confirms it with an ACK
         try:
             self.fc.send_source_set(self.cfg.fallback_set)
-            self._event(f"source set {self.cfg.fallback_set} sent", why=f"VIO unhealthy: {reason}",
+            self._event(f"source set {self.cfg.fallback_set} sent", why=why,
                         camera_height_m=None if self.camera_height_m is None else round(self.camera_height_m, 2))
         except Exception as e:
             self._event(f"source set {self.cfg.fallback_set} send failed", error=repr(e))
@@ -268,6 +296,14 @@ class VioHandover:
             # first, before anything that waits on the MAVLink link
             self._to_fallback(f"VIO unhealthy: {self.bridge.health()['reason']}", restart_next=False)
             return self.state
+        mode_fn = getattr(self.fc, 'mode', None)
+        mode = mode_fn() if (cfg.landing_modes and mode_fn is not None) else None
+        landing = mode is not None and mode in cfg.landing_modes
+        if self.state == VIO and landing:
+            # also before anything that waits on the link: the landing call holds it
+            self._send_fallback(f"FC in {mode}: land on set {cfg.fallback_set}")
+            self._need_restart = True
+            return self.state
         h = self._height()
         if self.on_set is None:
             # make sure the FC is on the near-ground source (its boot default anyway)
@@ -287,7 +323,7 @@ class VioHandover:
         if h is not None and h < cfg.down_m:
             self._need_restart = True                      # the tracker is near the ground again
         if self.state == FALLBACK:
-            if h is None or h < cfg.up_m:
+            if h is None or h < cfg.up_m or landing:
                 return self.state
             self.state = WAIT_VIO
             self._healthy_since = self._speed_ok_since = None
@@ -298,7 +334,7 @@ class VioHandover:
             return self.state
 
         # WAIT_VIO
-        if h is not None and h < cfg.down_m:
+        if landing or (h is not None and h < cfg.down_m):
             self.state = FALLBACK
             self._event('climb abandoned', camera_height_m=round(h, 2))
             return self.state
