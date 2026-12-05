@@ -1237,8 +1237,9 @@ class UdpOdometrySource:
         self.sock.settimeout(0.1)
         self.port = self.sock.getsockname()[1]
         self.stats = {'datagrams': 0, 'bad': 0, 'lost_flagged': 0, 'submitted': 0,
-                      'rejected': 0, 'seq_gaps': 0}
+                      'rejected': 0, 'seq_gaps': 0, 'held': 0}
         self.last = None             # newest decoded datagram
+        self._hold_until = 0.0
         self._last_seq = None
         self._last_bad = None
         self._stop = threading.Event()
@@ -1261,12 +1262,20 @@ class UdpOdometrySource:
             self.stats['seq_gaps'] += 1
         self._last_seq = d.seq
         self.last = d
+        if self._clock() < self._hold_until:
+            self.stats['held'] += 1
+            return False
         if d.lost:
             self.stats['lost_flagged'] += 1
             return False
         ok = self.bridge.submit(datagram_to_sample(d, self._clock()))
         self.stats['submitted' if ok else 'rejected'] += 1
         return ok
+
+    def hold(self, seconds: float):
+        """Tests: submit nothing for `seconds` (a VIO dropout the tracker
+        survives: the sidecar keeps tracking, its reset counter unchanged)."""
+        self._hold_until = self._clock() + float(seconds)
 
     def health(self) -> dict:
         d = self.last

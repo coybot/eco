@@ -165,6 +165,8 @@ vio:
     rangefinder_id: 0           # DISTANCE_SENSOR.id = RNGFNDn - 1; 0 = RNGFND1, the ARK
                                 #   Flow (platforms/orin/params/ark_flow_dronecan.param)
     landing_modes: [LAND]       # FC modes that select set 1 at once, at any height
+    keep_anchor: true           # after an in-flight drop with no tracker restart, keep the
+                                #   VIO's anchor; needs EK3_SRC_OPTIONS 0 (handover param file)
     fallback_set: 1
     vio_set: 2
     control_port: 14661         # the sidecar's control port (tracker restart), localhost

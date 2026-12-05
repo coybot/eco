@@ -304,3 +304,20 @@ def test_a_covariance_arducopter_would_sqrt_negative_goes_as_unknown():
         out = vb.pose_cov_for_fc(bad)
         assert math.isnan(out[0]) and len(out) == 21
     assert math.isnan(vb.pose_cov_for_fc(None)[0])
+
+
+def test_hold_submits_nothing_but_keeps_the_newest_datagram():
+    clock, mav = Clock(), FakeMav()
+    clock.t = 100.0
+    b = vb.VioBridge(down_convention(), sender=sender_for(mav), clock=clock, log=lambda s: None,
+                     recover_samples=1)
+    src = vb.UdpOdometrySource(b, port=0, clock=clock)
+    try:
+        src.hold(1.0)
+        d = dgram(1, 100.0)
+        assert src.handle(vb.encode_vio_datagram(d)) is False
+        assert src.stats['held'] == 1 and src.last is not None and src.stats['submitted'] == 0
+        clock.t = 101.5
+        assert src.handle(vb.encode_vio_datagram(dgram(2, 101.4))) is True
+    finally:
+        src.stop()

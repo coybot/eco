@@ -34,6 +34,13 @@ after the climb (drone/sim/results/vio_cuvslam/RESULTS.md: 11.5 m error from
     height above ground, gave flow innovations past the gate; EKF3 stopped
     fusing flow, the velocity ran away, LAND leaned up to 29 deg to follow it
     and the land detector never declared landed (no auto-disarm).
+  * Back to set 2 after an in-flight drop with no tracker restart (the
+    sidecar's reset counter unchanged since the anchor): keep the anchor
+    (`keep_anchor`, default on). The VIO's world is the one already mapped
+    onto the EKF; the EKF, which drifted on flow meanwhile, takes the VIO's
+    position at the switch (EK3_SRC_OPTIONS 0 in the param file). Re-anchoring
+    instead copies that flow drift, heading included, onto the VIO (SITL bar
+    (c4) seed 25). A new reset counter is a new world: anchor again.
 
 Camera height = downward rangefinder reading + `rangefinder_to_camera_m`
 (the camera's height above the ground minus the rangefinder's reading, both
@@ -73,14 +80,16 @@ def _log(msg):
 class HandoverConfig:
     KEYS = ('enabled', 'up_m', 'down_m', 'settle_s', 'max_speed_diff_mps', 'fallback_set',
             'vio_set', 'rangefinder_to_camera_m', 'max_range_age_s', 'restart_tracker',
-            'control_port', 'restart_timeout_s', 'tick_s', 'rangefinder_id', 'landing_modes')
+            'control_port', 'restart_timeout_s', 'tick_s', 'rangefinder_id', 'landing_modes',
+            'keep_anchor')
 
     def __init__(self, enabled: bool = False, up_m: float = 1.5, down_m: float = 1.0,
                  settle_s: float = 2.0, max_speed_diff_mps: float = 0.5, fallback_set: int = 1,
                  vio_set: int = 2, rangefinder_to_camera_m: float = 0.0, max_range_age_s: float = 0.5,
                  restart_tracker: bool = True, control_port: int = vb.VIO_UDP_DEFAULT_PORT + 1,
                  restart_timeout_s: float = 15.0, tick_s: float = 0.05,
-                 rangefinder_id: Optional[int] = None, landing_modes=('LAND',)):
+                 rangefinder_id: Optional[int] = None, landing_modes=('LAND',),
+                 keep_anchor: bool = True):
         if not 0.0 < down_m < up_m:
             raise ValueError("vio.handover: need 0 < down_m < up_m")
         if fallback_set not in (1, 2, 3) or vio_set not in (1, 2, 3) or fallback_set == vio_set:
@@ -103,6 +112,10 @@ class HandoverConfig:
         # FC modes (drone_sdk names) that select set 1 at once, at any height, and
         # hold it: the EKF then lands on flow it has fused for the whole descent.
         self.landing_modes = tuple(str(m).upper() for m in (landing_modes or ()))
+        # back on the VIO after a dropout the tracker survived (its reset counter
+        # unchanged since the last anchor): keep that anchor instead of
+        # re-anchoring onto the EKF, which navigated on flow + compass meanwhile.
+        self.keep_anchor = bool(keep_anchor)
 
     @classmethod
     def from_dict(cls, d: Optional[dict]) -> 'HandoverConfig':
@@ -219,6 +232,7 @@ class VioHandover:
         self._restart_id = 0
         self._restart_t = None
         self._restart_epoch = None
+        self._anchor_epoch = None       # the sidecar's reset counter when the anchor was set
         self._healthy_since = None
         self._speed_ok_since = None
         self._last_cmd_t = -1e9
@@ -366,7 +380,15 @@ class VioHandover:
             self._speed_ok_since = now
         if now - self._healthy_since < cfg.settle_s or now - self._speed_ok_since < cfg.settle_s:
             return self.state
-        self._anchor(raw, ekf)
+        epoch = self._epoch()
+        if (cfg.keep_anchor and epoch is not None and epoch == self._anchor_epoch
+                and self.bridge.anchor is not None):
+            # same tracker world as at the last anchor: keep it; the EKF takes
+            # the VIO's position at the switch (EK3_SRC_OPTIONS 0: no FC alignment)
+            self._event('anchor kept', sidecar_reset_counter=epoch)
+        else:
+            self._anchor(raw, ekf)
+            self._anchor_epoch = epoch
         if self._command(cfg.vio_set, f"VIO healthy {now - self._healthy_since:.1f} s, "
                                       f"speed agrees within {diff:.2f} m/s"):
             self.state = VIO

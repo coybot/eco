@@ -53,11 +53,18 @@ EK3_SRC3_POSZ 1
 EK3_SRC3_VELZ 0
 EK3_SRC3_YAW 0
 
-# EK3_SRC_OPTIONS bit 1 = AlignExtNavPosWhenUsingOptFlow [SRC :139, align_inactive_sources
-# :251]: while set 1 (flow) is active, the FC keeps the inactive VIO position aligned
-# to the EKF's, so the switch to set 2 does not step the position. Bit 0
-# (FuseAllVelocities) stays off.
-EK3_SRC_OPTIONS 2
+# EK3_SRC_OPTIONS 0: both bits off.
+# Bit 1 (AlignExtNavPosWhenUsingOptFlow) [SRC :139, align_inactive_sources :251] is
+# off on purpose. While set 1 (flow) is active, bit 1 moves the inactive VIO
+# position onto the EKF's. After a VIO dropout in flight, the EKF has drifted on
+# flow, so bit 1 would copy that drift onto the VIO at the switch back to set 2
+# (RESULTS.md, "Re-anchor after a dropout"). vio_handover does the alignment
+# instead: it anchors the VIO onto the EKF at the first switch, and keeps that
+# anchor after a dropout when the tracker survives (same sidecar reset_counter).
+# With bit 1 off, the switch to set 2 resets the EKF position to the VIO
+# (posxy_source_reset), so the flow drift is removed, not inherited.
+# Bit 0 (FuseAllVelocities) stays off.
+EK3_SRC_OPTIONS 0
 
 # Not set here: FLOW_* and RNGFND1_* (ark_flow_dronecan.param). Without a working
 # flow sensor set 1 has no horizontal source: take-off and landing would then be

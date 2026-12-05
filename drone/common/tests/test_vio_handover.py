@@ -83,6 +83,10 @@ class FakeBridge:
     def set_anchor(self, yaw, off):
         self.anchors.append((yaw, off))
 
+    @property
+    def anchor(self):
+        return self.anchors[-1] if self.anchors else None
+
 
 class Rig:
     """A handover with fakes; epoch = the sidecar's reset counter."""
@@ -162,7 +166,29 @@ def test_unhealthy_in_flight_drops_to_set_1_at_once_and_comes_back_without_a_res
     r.tick(50)
     assert r.h.state == vh.VIO and r.fc.sets[-1] == 2
     assert r.restarts == [1]                      # still high: the tracker was not near the ground
-    assert len(r.bridge.anchors) == 2             # re-anchored: the EKF moved on flow meanwhile
+    assert len(r.bridge.anchors) == 1             # same tracker world: the anchor is kept
+    assert any(e[1] == 'anchor kept' for e in r.h.events)
+
+
+def test_dropout_with_a_tracker_reset_re_anchors():
+    r = Rig()
+    r.climb_to_vio()
+    r.bridge.healthy = False
+    r.tick()
+    r.epoch += 1                                  # the tracker re-chained its world meanwhile
+    r.bridge.healthy = True
+    r.tick(50)
+    assert r.h.state == vh.VIO and len(r.bridge.anchors) == 2
+
+
+def test_keep_anchor_off_re_anchors_after_every_dropout():
+    r = Rig(keep_anchor=False)
+    r.climb_to_vio()
+    r.bridge.healthy = False
+    r.tick()
+    r.bridge.healthy = True
+    r.tick(50)
+    assert r.h.state == vh.VIO and len(r.bridge.anchors) == 2
 
 
 def test_descent_drops_to_set_1_and_the_next_climb_restarts_the_tracker():
