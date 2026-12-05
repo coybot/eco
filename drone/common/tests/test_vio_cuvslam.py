@@ -143,7 +143,9 @@ def test_hover_leveller_ignores_vibration_but_not_turning():
     # after a restart in flight: rotor vibration gives a big gyro spread (SITL: ~1.85 rad/s std)
     def hover(turn=0.0, seed=3):
         rng = np.random.default_rng(seed)
-        return [vc.ImuSample(i * 5_000_000, np.array([0.0, 0.0, turn]) + rng.normal(0, 1.85, 3),
+        vib = lambda t, f: 2.6 * math.sin(2 * math.pi * f * t)          # noqa: E731  (1.85 rad/s rms)
+        return [vc.ImuSample(i * 5_000_000, np.array([vib(i * 0.005, 37.0), vib(i * 0.005, 41.0), turn])
+                             + rng.normal(0, 0.02, 3),
                              np.array([0.05, -9.81, 0.02]) + rng.normal(0, 0.3, 3)) for i in range(220)]
     strict = vc.Leveller()
     hl = vc.Leveller(window_s=1.0, max_gyro_std=math.inf, max_gyro_mean=0.25, max_accel_dev=0.6, max_accel_std=1.5)
