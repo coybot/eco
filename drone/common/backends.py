@@ -75,6 +75,19 @@ class Backend(Protocol):
                           min_alt_floor_m: Optional[float] = None) -> bool: ...
 
 
+def enu_yaw(backend, yaw: float) -> float:
+    """A backend pose's yaw as radians counter-clockwise from east (ENU).
+
+    Backends say which convention their get_pose() yaw uses with YAW_CONVENTION:
+    the Godot sims report ENU; the flight controller (HardwareBackend) reports a
+    compass heading, 0 = north, clockwise. A backend without the attribute is
+    taken as compass, as reasoning_loop._compass_yaw does.
+    """
+    if getattr(backend, "YAW_CONVENTION", "compass") == "enu":
+        return yaw
+    return math.pi / 2 - yaw
+
+
 def world_from_range_bearing(
     pose: Optional[Tuple[float, float, float, float]],
     range_m: Optional[float],
@@ -116,6 +129,10 @@ class HardwareBackend:
     goto/orbit/get_position) instead of `nav` — goto/loiter/drive route through
     it directly over MAVLink rather than through Nav2.
     """
+
+    # get_pose() yaw is the flight controller's heading (ATTITUDE.yaw / plane
+    # attitude): 0 = north, clockwise. x/y are ENU. See enu_yaw().
+    YAW_CONVENTION = "compass"
 
     def __init__(self, drone_sdk=None, perception=None, nav=None,
                  vehicle_class: str = "quadcopter", plane_sdk=None):
@@ -190,7 +207,7 @@ class HardwareBackend:
             frame = self.capture_frame()
         if frame is None:
             return []
-        pose = self.get_pose()
+        pose = self._enu_pose()
         out = []
         for d in self._perception.detect(frame):
             # PerceptionService.Detection.direction_deg: + = right of center.
@@ -219,7 +236,17 @@ class HardwareBackend:
         bearing = math.radians(-est.estimate_direction(bbox, frame_shape[1]))
         return Detection(label=label, score=score, bbox=tuple(bbox), range_m=distance_m,
                          bearing_rad=bearing,
-                         world_xyz=world_from_range_bearing(self.get_pose(), distance_m, bearing))
+                         world_xyz=world_from_range_bearing(self._enu_pose(), distance_m, bearing))
+
+    def _enu_pose(self):
+        """get_pose() with the yaw turned into ENU, which world_from_range_bearing
+        expects. Grounding with the compass heading put every sighting in the
+        wrong place: facing north (yaw 0) was read as facing east."""
+        pose = self.get_pose()
+        if pose is None:
+            return None
+        x, y, z, yaw = pose
+        return (x, y, z, enu_yaw(self, yaw))
 
     def get_pose(self) -> Optional[Tuple[float, float, float, float]]:
         if self._is_fixedwing():
@@ -275,12 +302,17 @@ class HardwareBackend:
         # call doesn't crash on a quad-only rig.
         if self._sdk is not None and hasattr(self._sdk, "set_velocity"):
             try:
-                # set_velocity takes vz DOWN (body NED); climb here is up-positive,
-                # as in SimBackend and every caller (follow.py's _climb_for). Passing it
-                # through unchanged sent an aircraft below its follow altitude further
-                # down. yaw_rate is still dropped: set_velocity's setpoint masks out yaw
-                # and yaw rate, so turning needs a new drone_sdk primitive (not here).
-                self._sdk.set_velocity(airspeed, 0.0, -climb)
+                # drone_sdk speaks body NED: vz DOWN and yaw rate CLOCKWISE (deg/s).
+                # This seam speaks climb up-positive and yaw_rate counter-clockwise
+                # (rad/s, ENU), as SimBackend and follow.py do. Before: climb was
+                # passed through unchanged (an aircraft below its follow altitude
+                # was told to descend) and yaw_rate was dropped (set_velocity
+                # masks yaw), so a follow on hardware could never turn.
+                turn = getattr(self._sdk, "_set_velocity_yaw_rate", None)
+                if turn is not None:
+                    turn(airspeed, 0.0, -climb, -math.degrees(yaw_rate))
+                else:
+                    self._sdk.set_velocity(airspeed, 0.0, -climb)
             except Exception:
                 pass
 

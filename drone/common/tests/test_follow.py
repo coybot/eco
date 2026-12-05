@@ -18,6 +18,8 @@ gating candidates against the prediction.
 """
 
 import math
+
+import pytest
 import sys
 from pathlib import Path
 
@@ -305,6 +307,89 @@ def test_hardware_backend_climb_is_sent_as_down_velocity():
     hb = HardwareBackend(drone_sdk=sdk)
     hb.drive(1.5, 0.3, climb=2.0)
     assert sdk.sent == [(1.5, 0.0, -2.0)]
+
+
+def test_hardware_backend_turns_with_a_clockwise_yaw_rate():
+    """The seam's yaw_rate is ENU (counter-clockwise, rad/s); drone_sdk's is NED
+    (clockwise, deg/s). A left turn must reach the FC as a negative rate."""
+    from backends import HardwareBackend
+
+    class _Sdk:
+        def __init__(self):
+            self.sent = []
+
+        def set_velocity(self, *a):
+            raise AssertionError("must use the yaw-rate setpoint")
+
+        def _set_velocity_yaw_rate(self, vx, vy, vz, rate_dps):
+            self.sent.append((vx, vy, vz, rate_dps))
+
+    sdk = _Sdk()
+    HardwareBackend(drone_sdk=sdk).drive(2.0, math.radians(20.0), climb=1.0)
+    (vx, vy, vz, rate), = sdk.sent
+    assert (vx, vy, vz) == (2.0, 0.0, -1.0) and rate == pytest.approx(-20.0)
+
+
+def test_hardware_grounding_uses_the_compass_heading_correctly():
+    """FC yaw is a compass heading. Facing north (yaw 0), a box straight ahead at
+    10 m is 10 m NORTH; it used to be put 10 m east."""
+    from backends import HardwareBackend, enu_yaw
+
+    class _Perc:
+        class distance_estimator:
+            @staticmethod
+            def estimate(label, bbox, shape):
+                return 10.0
+
+            @staticmethod
+            def estimate_direction(bbox, width):
+                return 0.0
+
+    hb = HardwareBackend(perception=_Perc())
+    hb.get_pose = lambda: (0.0, 0.0, 5.0, 0.0)         # compass 0 = north
+    d = hb.ground_bbox("person", 0.9, (0, 0, 10, 10), (100, 100, 3))
+    assert d.world_xyz[0] == pytest.approx(0.0, abs=1e-9) and d.world_xyz[1] == pytest.approx(10.0)
+    hb.get_pose = lambda: (0.0, 0.0, 5.0, math.pi / 2)  # compass 90 = east
+    d = hb.ground_bbox("person", 0.9, (0, 0, 10, 10), (100, 100, 3))
+    assert d.world_xyz[0] == pytest.approx(10.0) and d.world_xyz[1] == pytest.approx(0.0, abs=1e-9)
+
+    class _Sim:
+        YAW_CONVENTION = "enu"
+    assert enu_yaw(_Sim(), 0.3) == 0.3 and enu_yaw(hb, 0.0) == pytest.approx(math.pi / 2)
+
+
+def test_follow_turns_toward_a_target_on_a_compass_backend():
+    """A quad facing north (compass 0) with the target due west must turn LEFT
+    (positive ENU yaw rate), as it would in the ENU sims."""
+    from follow import FollowExecutor
+
+    class _Compass:
+        def __init__(self):
+            self.driven = []
+
+        def get_pose(self):
+            return (0.0, 0.0, 5.0, 0.0)
+
+        def detect(self):
+            from backends import Detection
+            return [Detection(label="person", score=0.9, world_xyz=(-8.0, 0.0, 0.0))]
+
+        def drive(self, airspeed, yaw_rate, climb=0.0):
+            self.driven.append(yaw_rate)
+
+    class _Enu(_Compass):
+        YAW_CONVENTION = "enu"
+
+        def get_pose(self):
+            return (0.0, 0.0, 5.0, math.pi / 2)   # the same heading, ENU
+
+    rates = []
+    for cls in (_Compass, _Enu):
+        b = cls()
+        FollowExecutor(b, get_class("rover"), "person").step(now=T0)
+        FollowExecutor(b, get_class("rover"), "person").step(now=T0)
+        rates.append(b.driven[-1])
+    assert rates[0] > 0 and rates[0] == pytest.approx(rates[1])
 
 
 def test_gate_scales_to_the_vehicle_world():
