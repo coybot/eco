@@ -282,3 +282,12 @@ def test_bad_watchdog_key_fails_loudly():
                              sender=lambda fn: None, log=lambda s: None)
     with pytest.raises(ValueError):
         vb.start_from_config({'enabled': True, 'source': 'serial'}, log=lambda s: None)
+
+
+def test_sample_without_velocity_goes_as_position_only():
+    # ArduPilot 4.7.1 hands ODOMETRY velocity to the EKF without a NaN check
+    clock, mav = Clock(), FakeMav()
+    run_source([dgram(1, 100.0, vel=None), dgram(2, 100.033, vel=(0.1, 0.0, 0.0))], clock, mav)
+    kinds = [n for n, _ in mav.sent]
+    assert kinds == ['vision_position_estimate', 'odometry']
+    assert all(math.isfinite(v) for v in odoms(mav)[0][7:10])

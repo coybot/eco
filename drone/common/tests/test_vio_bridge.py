@@ -332,7 +332,8 @@ def test_fast_source_is_downsampled_to_the_tick_rate():
     t_end, next_tick = clock.t + 1.0, clock.t
     while clock.t < t_end:
         clock.t += 0.01
-        b.submit(vb.OdomSample(t=clock.t, position=(0, 0, 0), orientation=(1, 0, 0, 0)))
+        b.submit(vb.OdomSample(t=clock.t, position=(0, 0, 0), orientation=(1, 0, 0, 0),
+                               velocity=(0, 0, 0)))
         if clock.t >= next_tick:
             b.step()
             next_tick += 1 / 30

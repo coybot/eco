@@ -26,7 +26,9 @@ and child_frame_id = MAV_FRAME_BODY_FRD, anything else is dropped silently.
                 the odometry's x axis is; the EKF adopts the source's heading.
   * q           attitude, body FRD -> local frame, (w, x, y, z).
   * vx, vy, vz  velocity in BODY FRD (x forward, y right, z down), m/s. The FC
-                rotates it into the local frame with q (vel = q * vel).
+                rotates it into the local frame with q (vel = q * vel) and
+                hands it to the EKF WITHOUT a NaN check, so a sample with no
+                velocity is sent as VISION_POSITION_ESTIMATE instead.
   * pose_covariance  21-element upper triangle of the 6x6 (x, y, z, roll,
                 pitch, yaw) covariance. ArduPilot uses only
                 posErr = sqrt(c[0] + c[6] + c[11]) and
@@ -634,6 +636,11 @@ class VioBridge:
         usec = int(s.t * 1e6)
         quality = 0 if s.quality is None else s.quality
         message = self.message
+        if message == 'odometry' and s.vel is None:
+            # ArduPilot 4.7.1 feeds ODOMETRY's velocity to the EKF unchecked
+            # (handle_odometry -> writeExtNavVelData): a NaN "unknown" velocity
+            # would poison it. A sample without velocity goes as position only.
+            message = 'vision'
         if message == 'odometry' and not hasattr(m.mav, 'odometry_send'):
             # ODOMETRY is MAVLink 2 only; a MAVLink 1 link cannot carry it.
             if not self._link_mavlink1_warned:
