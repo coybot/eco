@@ -64,13 +64,14 @@ def _log(msg):
 class HandoverConfig:
     KEYS = ('enabled', 'up_m', 'down_m', 'settle_s', 'max_speed_diff_mps', 'fallback_set',
             'vio_set', 'rangefinder_to_camera_m', 'max_range_age_s', 'restart_tracker',
-            'control_port', 'restart_timeout_s', 'tick_s')
+            'control_port', 'restart_timeout_s', 'tick_s', 'rangefinder_id')
 
     def __init__(self, enabled: bool = False, up_m: float = 1.5, down_m: float = 1.0,
                  settle_s: float = 2.0, max_speed_diff_mps: float = 0.5, fallback_set: int = 1,
                  vio_set: int = 2, rangefinder_to_camera_m: float = 0.0, max_range_age_s: float = 0.5,
                  restart_tracker: bool = True, control_port: int = vb.VIO_UDP_DEFAULT_PORT + 1,
-                 restart_timeout_s: float = 15.0, tick_s: float = 0.05):
+                 restart_timeout_s: float = 15.0, tick_s: float = 0.05,
+                 rangefinder_id: Optional[int] = None):
         if not 0.0 < down_m < up_m:
             raise ValueError("vio.handover: need 0 < down_m < up_m")
         if fallback_set not in (1, 2, 3) or vio_set not in (1, 2, 3) or fallback_set == vio_set:
@@ -86,6 +87,10 @@ class HandoverConfig:
         self.control_port = int(control_port)
         self.restart_timeout_s = float(restart_timeout_s)
         self.tick_s = float(tick_s)
+        # DISTANCE_SENSOR.id to read (the RNGFNDn instance, 0-based); None = the
+        # newest downward reading of any. Set it when more than one rangefinder
+        # faces down, or the camera height mixes sensors.
+        self.rangefinder_id = None if rangefinder_id is None else int(rangefinder_id)
 
     @classmethod
     def from_dict(cls, d: Optional[dict]) -> 'HandoverConfig':
@@ -135,11 +140,11 @@ class DroneSdkFc:
             msg = self.sdk._fc_cached(kind, max_age=max_age)
         return msg
 
-    def range_m(self, max_age: float) -> Optional[float]:
-        r = self.sdk.get_downward_range(max_age_s=max_age)
+    def range_m(self, max_age: float, sensor_id: Optional[int] = None) -> Optional[float]:
+        r = self.sdk.get_downward_range(max_age_s=max_age, sensor_id=sensor_id)
         if r is None:
             self.sdk._pump(0.05)
-            r = self.sdk.get_downward_range(max_age_s=max_age)
+            r = self.sdk.get_downward_range(max_age_s=max_age, sensor_id=sensor_id)
         return r
 
     def ekf(self) -> Optional[Tuple[Tuple[float, float, float], Tuple[float, float, float], float]]:
@@ -224,7 +229,7 @@ class VioHandover:
         self._log(f"{what} {detail if detail else ''}")
 
     def _height(self) -> Optional[float]:
-        r = self.fc.range_m(self.cfg.max_range_age_s)
+        r = self.fc.range_m(self.cfg.max_range_age_s, self.cfg.rangefinder_id)
         h = None if r is None else r + self.cfg.rangefinder_to_camera_m
         self.camera_height_m = h
         return h

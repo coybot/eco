@@ -7,6 +7,7 @@ Run: cd eco && python3 -m pytest drone/common/tests/test_vio_handover.py -v
 
 import math
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -34,8 +35,10 @@ class FakeFc:
         self.ekf_state = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0)
         self.sets = []
         self.refuse = False
+        self.range_ids = []
 
-    def range_m(self, max_age):
+    def range_m(self, max_age, sensor_id=None):
+        self.range_ids.append(sensor_id)
         return self.range
 
     def ekf(self):
@@ -327,3 +330,31 @@ def test_health_loss_while_not_on_the_vio_sends_nothing():
     n = len(r.fc.sets)
     r.bridge.trip()
     assert r.fc.sets[n:] == [] and r.h.state == vh.FALLBACK
+
+
+def test_handover_reads_the_configured_rangefinder_id():
+    fc = FakeFc()
+    h = vh.VioHandover(FakeBridge(), vh.HandoverConfig(enabled=True, rangefinder_id=0),
+                       fc=fc, log=lambda s: None)
+    h.step()
+    assert fc.range_ids and set(fc.range_ids) == {0}
+    assert vh.HandoverConfig.from_dict({"rangefinder_id": 1}).rangefinder_id == 1
+    assert vh.HandoverConfig().rangefinder_id is None
+
+
+def test_drone_sdk_downward_range_by_sensor_id(monkeypatch):
+    import drone_sdk
+    from pymavlink.dialects.v20 import ardupilotmega as mavlink
+    monkeypatch.setattr(drone_sdk, "_downward_range", None)
+    monkeypatch.setattr(drone_sdk, "_downward_ranges", {})
+
+    def ds(sensor_id, cm):
+        m = mavlink.MAVLink_distance_sensor_message(0, 8, 3000, cm, 0, sensor_id, 25, 0)
+        m._timestamp = time.time()
+        return m
+    drone_sdk._on_message(None, ds(0, 250))     # the ARK, RNGFND1
+    drone_sdk._on_message(None, ds(1, 40))      # another downward sensor, newer
+    assert drone_sdk.get_downward_range() == 0.40
+    assert drone_sdk.get_downward_range(sensor_id=0) == 2.50
+    assert drone_sdk.get_downward_range(sensor_id=1) == 0.40
+    assert drone_sdk.get_downward_range(sensor_id=2) is None

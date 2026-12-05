@@ -152,8 +152,8 @@ vio:
   # Near-ground handover (vio_handover.py). The VIO is not usable near the ground,
   # so the FC takes off and lands on EKF source set 1 (optical flow) and uses
   # the VIO (set 2) only while the camera is clear of the ground. Needs the FC
-  # params in platforms/orin/params/gps_denied_vio_handover.param, an optical
-  # flow sensor and a downward rangefinder.
+  # params in platforms/orin/params/ark_flow_dronecan.param and
+  # gps_denied_vio_handover.param (the ARK Flow: flow sensor + downward rangefinder).
   handover:
     enabled: false
     up_m: 1.5                   # camera height: restart the tracker, then switch to the VIO
@@ -162,6 +162,8 @@ vio:
     max_speed_diff_mps: 0.5     # |VIO horizontal speed - EKF's| allowed during settle_s
     rangefinder_to_camera_m: 0.0  # camera height above ground minus the downward
                                 #   rangefinder's reading, both measured on the ground
+    rangefinder_id: 0           # DISTANCE_SENSOR.id = RNGFNDn - 1; 0 = RNGFND1, the ARK
+                                #   Flow (platforms/orin/params/ark_flow_dronecan.param)
     fallback_set: 1
     vio_set: 2
     control_port: 14661         # the sidecar's control port (tracker restart), localhost
