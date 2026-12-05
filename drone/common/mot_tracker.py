@@ -317,7 +317,11 @@ class BotSortTracker:
         return i
 
     # -- main --------------------------------------------------------------
-    def update(self, xyxy, scores, classes, frame: Optional[np.ndarray] = None) -> List[TrackOutput]:
+    def update(self, xyxy, scores, classes, frame: Optional[np.ndarray] = None,
+               camera_motion: Optional[np.ndarray] = None) -> List[TrackOutput]:
+        """One frame. `frame` (RGB) feeds camera-motion compensation; `camera_motion`, a
+        2x3 affine from the previous frame to this one, replaces the estimate when the
+        caller already has it (another estimator, or a cache in an evaluation)."""
         cfg = self.cfg
         self.frame_id += 1
         fid = self.frame_id
@@ -340,10 +344,14 @@ class BotSortTracker:
             t.predict()
 
         # camera-motion compensation of every predicted state
-        if self.cmc is not None and frame is not None:
+        H = None
+        if camera_motion is not None:
+            H = np.asarray(camera_motion, dtype=float).reshape(2, 3)
+        elif self.cmc is not None and frame is not None:
             t0 = time.perf_counter()
             H = self.cmc.apply(frame)
             self.last_cmc_ms = (time.perf_counter() - t0) * 1e3
+        if H is not None:
             if not np.allclose(H, np.eye(2, 3)):
                 for t in pool + unconfirmed:
                     t.warp(H)
