@@ -338,8 +338,7 @@ class DepthnavController:
                 rate = float(np.clip(self.yaw_gain * err, -vc.max_yaw_rate_radps,
                                      vc.max_yaw_rate_radps))
                 return np.array([0.0, 0.0, 0.0, rate], dtype=np.float32)
-            self._aligning = False
-            self._start_episode(pos, goal, yaw, vel)
+            self._start_episode(pos, goal, yaw, vel)   # fresh episode from the aligned pose
             self._aligning = False
 
         img = self.image()
