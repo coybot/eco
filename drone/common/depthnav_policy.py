@@ -42,8 +42,12 @@ ArduPilot (MAV_FRAME_BODY_OFFSET_NED). Each control tick (``control_dt``, 0.1 s 
 integrating its acceleration into a velocity reference held within ``leash_mps`` of
 the measured velocity and capped at the class speed. The reference is rotated into
 the body frame; yaw rate is ``yaw_gain`` x the heading error, capped at the class's
-yaw rate. Descent stops below ``altitude_floor_m``. ArduPilotActuator applies its
-own speed, yaw-rate and altitude limits on top.
+yaw rate. Descent is limited so the aircraft can stop by ``altitude_floor_m``: the
+descent speed is at most what a vertical deceleration of ``descent_decel_mps2`` with a
+jerk limit of ``descent_jerk_mps3`` can stop in the height left above the floor
+(ArduCopter's fitted vertical response: 1.0 m/s^2, 2.0 m/s^3; a plain "no descent below
+the floor" overshot it by about 0.8 m in SITL and touched the ground). ArduPilotActuator
+applies its own speed, yaw-rate and altitude limits on top.
 
 Align first. depthnav's episodes always start facing the goal (spawn heading = goal
 bearing + N(0, 0.2 rad)), so its camera always looks where it is about to fly. At the
@@ -267,7 +271,8 @@ class DepthnavController:
                  control_dt: float = 0.1, target_speed_mps: Optional[float] = None,
                  mount_pitch_deg: float = 0.0, near_m: float = 0.05, far_m: float = 10.0,
                  max_frame_age_s: float = 0.5, leash_mps: float = 1.0, yaw_gain: float = 4.0,
-                 altitude_floor_m: float = 0.8, threads: int = 1,
+                 altitude_floor_m: float = 0.8, descent_decel_mps2: Optional[float] = 1.0,
+                 descent_jerk_mps3: Optional[float] = 2.0, threads: int = 1,
                  align_first_rad: Optional[float] = 0.35,
                  image_fn: Optional[Callable[[], Optional[np.ndarray]]] = None,
                  clock: Optional[Callable[[], float]] = None, policy=None):
@@ -287,6 +292,8 @@ class DepthnavController:
         self.leash = float(leash_mps)
         self.yaw_gain = float(yaw_gain)
         self.altitude_floor_m = altitude_floor_m
+        self.descent_decel = descent_decel_mps2
+        self.descent_jerk = descent_jerk_mps3
         self.align_first_rad = align_first_rad
         self.clock = clock or time.monotonic
         self._goal = None
@@ -323,6 +330,20 @@ class DepthnavController:
             return None
         return resample_depth(frame_to_metric(frame), frame.fx, frame.fy, frame.ppx, frame.ppy,
                               mount_pitch_rad=self.mount_pitch, near=self.near, far=self.far)
+
+    def max_descent_mps(self, alt_m: float) -> float:
+        """Fastest descent (m/s, >= 0) from which the aircraft still stops at the floor:
+        v^2 / (2 a) + v a / (2 j) = h  ->  v = (-a^2/j + sqrt(a^4/j^2 + 8 a h)) / 2.
+        Without a deceleration it is the old rule: no descent below the floor."""
+        h = alt_m - float(self.altitude_floor_m)
+        if h <= 0.0:
+            return 0.0
+        a = self.descent_decel
+        if a is None:
+            return float("inf")
+        j = self.descent_jerk
+        b = a * a / j if j else 0.0
+        return 0.5 * (-b + math.sqrt(b * b + 8.0 * a * h))
 
     # ------------------------------------------------------------------ control
     def __call__(self, agent, obs) -> np.ndarray:
@@ -395,8 +416,8 @@ class DepthnavController:
         c, s_ = math.cos(-yaw), math.sin(-yaw)
         vw = self._v_ref
         vb = np.array([c * vw[0] - s_ * vw[1], s_ * vw[0] + c * vw[1], vw[2]])
-        if self.altitude_floor_m is not None and pos[2] < self.altitude_floor_m and vb[2] < 0:
-            vb[2] = 0.0
+        if self.altitude_floor_m is not None and vb[2] < 0:
+            vb[2] = max(vb[2], -self.max_descent_mps(float(pos[2])))
         rate = float(np.clip(self.yaw_gain * _wrap(yaw_cmd - yaw),
                              -vc.max_yaw_rate_radps, vc.max_yaw_rate_radps))
         return np.array([vb[0], vb[1], vb[2], rate], dtype=np.float32)
@@ -407,7 +428,8 @@ def build_controller(spec: Optional[dict], frame_source: Optional[Callable] = No
     """config -> controller. ``spec`` is ``autonomy_fallback.controller``:
     ``None`` / ``{type: potential_field}`` -> l5_core.reactive_goto_controller() (default);
     ``{type: depthnav, onnx: PATH, target_speed_mps, near_m, far_m, leash_mps,
-    yaw_gain, altitude_floor_m, threads, align_first_rad}`` -> DepthnavController."""
+    yaw_gain, altitude_floor_m, descent_decel_mps2, descent_jerk_mps3, threads,
+    align_first_rad}`` -> DepthnavController."""
     spec = dict(spec or {})
     kind = str(spec.get("type", "potential_field")).lower()
     if kind in ("potential_field", "reactive", "default"):
@@ -422,7 +444,8 @@ def build_controller(spec: Optional[dict], frame_source: Optional[Callable] = No
     if onnx and base_dir is not None and not Path(onnx).is_absolute():
         onnx = str(Path(base_dir) / onnx)
     kw = {k: spec[k] for k in ("target_speed_mps", "near_m", "far_m", "leash_mps", "yaw_gain",
-                               "altitude_floor_m", "threads", "max_frame_age_s",
+                               "altitude_floor_m", "descent_decel_mps2", "descent_jerk_mps3",
+                               "threads", "max_frame_age_s",
                                "align_first_rad") if k in spec}
     return DepthnavController(onnx_path=onnx, frame_source=frame_source, control_dt=control_dt,
                               mount_pitch_deg=mount_pitch_deg, **kw)

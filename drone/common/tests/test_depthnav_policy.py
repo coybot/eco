@@ -193,6 +193,30 @@ def test_controller_altitude_floor_and_blind_hover():
     assert np.all(a == 0.0)
 
 
+def test_descent_is_limited_so_the_aircraft_stops_at_the_floor():
+    pol = FakePolicy([0.0, 0.0, 0.0, 0.0])                     # free fall: wants to descend
+    ctl = dp.DepthnavController(policy=pol, image_fn=lambda: np.full((72, 128), 10.0),
+                                control_dt=0.1)
+    # v^2/(2a) + v a/(2j) = h with a = 1, j = 2: 1 m above the floor -> 1.19 m/s
+    assert ctl.max_descent_mps(1.8) == pytest.approx(1.186, abs=1e-3)
+    assert ctl.max_descent_mps(0.8) == 0.0 and ctl.max_descent_mps(0.3) == 0.0
+    a = ctl(_agent(pos=(0, 0, 1.0), vel=(0, 0, -2.0)), _obs())
+    assert a[2] == pytest.approx(-ctl.max_descent_mps(1.0), abs=1e-6)   # 0.2 m left: slow
+    assert -0.6 < a[2] < 0.0
+    # stopping from that speed under the fitted vertical response stays above the floor
+    v, acc, z, dt = float(a[2]), 0.0, 1.0, 0.02
+    for _ in range(300):
+        acc += float(np.clip((0.0 - v) / 0.2 - acc, -2.0 * dt, 2.0 * dt))
+        acc = float(np.clip(acc, -1.0, 1.0))
+        v += acc * dt
+        z += v * dt
+        assert z > 0.8 - 0.05
+    # descent_decel_mps2=None: the old rule (stop only below the floor)
+    old = dp.DepthnavController(policy=FakePolicy([0.0] * 4), descent_decel_mps2=None,
+                                image_fn=lambda: np.full((72, 128), 10.0), control_dt=0.1)
+    assert old.max_descent_mps(1.0) == float("inf") and old.max_descent_mps(0.5) == 0.0
+
+
 def test_controller_new_goal_resets_episode():
     pol = FakePolicy([0.0, 0.0, dp.GRAVITY, 0.0])
     ctl = dp.DepthnavController(policy=pol, image_fn=lambda: np.full((72, 128), 10.0))
