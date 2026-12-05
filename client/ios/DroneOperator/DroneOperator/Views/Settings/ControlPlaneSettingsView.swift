@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Lets the operator switch between AWS (cloud, the default) and a local
-/// Ground Control Station (see eco/gcs/README.md) - a PC, Mac, or NVIDIA
+/// Ground Control Station (see docs/control-plane.md in the eco repo) - a PC, Mac, or NVIDIA
 /// Thor on the same network. Reachable from the Settings tab.
 struct ControlPlaneSettingsView: View {
     @Environment(MQTTService.self) private var mqttService

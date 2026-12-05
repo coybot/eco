@@ -9,7 +9,7 @@ Mirrors the app's two channels:
     ``drone/{id}/chat/+/response`` and ``drone/{id}/status`` to learn when drones are
     online and to receive the response payload (``image_urls`` / ``video_urls``).
 
-On Hoopoe the MQTT side authenticates with an IoT device/fleet certificate (the
+On the sim host the MQTT side authenticates with an IoT device/fleet certificate (the
 wildcard ``drone-policy-dev`` allows subscribing to ``drone/+/...``), so no Cognito
 is needed for the self-contained path. The API side needs a bearer token
 (``ISHMAEL_API_TOKEN``) — a Cognito id/access token for the owning user.

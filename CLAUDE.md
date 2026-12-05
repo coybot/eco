@@ -16,7 +16,7 @@ Install scripts copy `drone/common/*.py` flat into `~/drone-api/` (or your chose
 
 - **Cloud**: `daemon.py` connects to AWS IoT Core using `certs/` + `iot_endpoint` in `config.yaml`, subscribes to command topics, executes sandboxed Python that calls `drone_sdk`.
 - **Local (perception loop)**: `run_prompt.py` runs the Track A perception loop over SSH; it uses the same `config.yaml` defaults for MAVLink when you do not pass `--mav-port` / `--mav-baud`.
-- **Local (Ground Control Station)**: `config.yaml`'s `control_plane: gcs` (default `aws`) points `daemon.py` at a GCS server (see `gcs/README.md`) instead of AWS IoT Core — same MQTT topics, no AWS account or internet needed. The GCS runs the same `aws/src` Lambda handlers unmodified against local storage and a local model (Ollama/vLLM) instead of DynamoDB/Bedrock. iOS/Android switch control planes from their Settings screen.
+- **Local (Ground Control Station)**: `config.yaml`'s `control_plane: gcs` (default `aws`) points `daemon.py` at a GCS server (see `docs/control-plane.md`) instead of AWS IoT Core — same MQTT topics, no AWS account or internet needed. iOS/Android switch control planes from their Settings screen.
 
 `drone_sdk._connect()` resolves the flight controller MAVLink `target_system` / `target_component` the same way as `run_prompt.py` (prefer ArduPilot heartbeats; avoid bogus `sys=0`).
 
@@ -28,30 +28,7 @@ Install scripts copy `drone/common/*.py` flat into `~/drone-api/` (or your chose
 
 ## Deployment
 
-Three targets, two deploy steps. Mobile (iOS) has no deploy step unless the app itself changed.
-
-### AWS Lambda (`aws/src/handler.py`, `conversations.py`, etc.)
-
-```bash
-cd eco/aws
-PATH="/opt/homebrew/bin:$PATH" sam build && PATH="/opt/homebrew/bin:$PATH" sam deploy
-```
-
-`samconfig.toml` pins stack `drone-api`, profile `coybot`, region **us-east-2** and
-`no_execute_changeset = true`. The coybot org's region SCP denies Lambda, DynamoDB,
-S3, API Gateway, IoT and Cognito everywhere except us-east-2. `sam deploy` stops at
-a change set: read it with `aws cloudformation describe-change-set`, then run
-`aws cloudformation execute-change-set`. Pass `GoogleClientSecret` on every deploy
-that touches the Cognito Google IdP (it is `NoEcho`, never in git).
-
-After a deploy that **replaces** the stack (new account, region or user pool), run
-`python3 aws/scripts/write_client_configs.py`. It reads the stack outputs and
-rewrites the iOS, Android, website `/operator` and drone stack configs. Each
-aircraft then needs a new IoT certificate for the new account.
-
-**Do NOT use `sst deploy` for `eco/aws`.** The `sst.config.ts` uses a `create`-only Pulumi command resource — SST only runs SAM on the very first deploy and silently skips it on all subsequent ones (exits 0, deploys nothing). Always run SAM directly.
-
-SAM CLI is at `/opt/homebrew/bin/sam` (installed via Homebrew). If changes aren't being picked up, clear the build cache first: `rm -rf .aws-sam`.
+The cloud service is not in this repo. Mobile has no deploy step unless the app itself changed.
 
 ### Drone on-device (`daemon.py`, `drone_sdk.py`, or any `drone/common/*.py`)
 
@@ -87,8 +64,8 @@ See the root `CLAUDE.md` for the full SSH options (password-only, `StrictHostKey
 ### Adding a new SDK function
 
 1. Add it to `drone/common/drone_sdk.py`
-2. Update `SYSTEM_PROMPT` in `aws/src/handler.py`
-3. Deploy both targets above (AWS + drone)
+2. Add it to the cloud planner's system prompt (cloud service, not in this repo)
+3. Deploy the drone code, then the cloud
 
 ### Safety gate (`daemon.py` blocked patterns)
 
@@ -98,6 +75,3 @@ See the root `CLAUDE.md` for the full SSH options (password-only, `StrictHostKey
 
 - Prefer `uv` for Python environments where applicable (see team conventions).
 
-## Papers / perception stack
-
-Design references live under `~/code/ys/a/papers/` on some workstations (not shipped in this repo). Product docs for the VLM + planner flow are under `docs/`.

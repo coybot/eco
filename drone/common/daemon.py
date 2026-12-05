@@ -52,7 +52,7 @@ IOT_ENDPOINT = config.get('iot_endpoint')
 LOG_LEVEL = config.get('log_level', 'INFO')
 
 # Control plane: "aws" (default, AWS IoT Core mTLS) or "gcs" (a local Ground
-# Control Station's mosquitto broker - see gcs/README.md and
+# Control Station's mosquitto broker - see docs/control-plane.md and
 # config.yaml.example's `gcs:` section). Same topics either way; only the
 # transport/auth differs (build_mqtt_connection(), below).
 CONTROL_PLANE = config.get('control_plane', 'aws')
@@ -1731,7 +1731,7 @@ def on_video_command(topic, payload, **kwargs):
 
     if CONTROL_PLANE == 'gcs':
         # Video streaming uses AWS Kinesis Video Streams WebRTC - no local
-        # equivalent in GCS mode (see gcs/README.md's "degraded features").
+        # equivalent in GCS mode (see docs/control-plane.md's "degraded features").
         logger.info("Video command received but unsupported in GCS mode (control_plane: gcs)")
         if _mqtt_connection:
             _mqtt_connection.publish(
@@ -2170,7 +2170,7 @@ def resubscribe_topics(connection):
 
     # Thing Shadow (offline-safe decommission/reset) is an AWS IoT-specific
     # service - there's no equivalent to subscribe to on a local GCS
-    # mosquitto broker, so this whole block is AWS-only. See gcs/README.md's
+    # mosquitto broker, so this whole block is AWS-only. See docs/control-plane.md's
     # "degraded features" section: wifi/battery-config/factory-reset are
     # store-only (REST) in GCS mode rather than live-pushed via shadow.
     if CONTROL_PLANE == 'aws':
@@ -2263,7 +2263,7 @@ def _build_aws_mqtt_connection():
 def _build_gcs_mqtt_connection():
     """A local Ground Control Station's mosquitto broker instead of AWS IoT
     Core - plain TCP (or TLS with a self-signed CA) and username/password
-    auth instead of mTLS certs. See gcs/README.md and this file's
+    auth instead of mTLS certs. See docs/control-plane.md and this file's
     config.yaml.example `gcs:` section. Returns drone/common/gcs_mqtt.py's
     PahoMqttAdapter, which exposes the same .publish/.subscribe/.disconnect
     surface as the awsiot mqtt_connection above, so every call site below

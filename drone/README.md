@@ -16,7 +16,7 @@ This is the drone-side software for the Coybot platform. It runs on NVIDIA Jetso
 > **Looking for the L5 fleet controller?** The zero-intervention multi-agent navigation
 > result (quad + rover, 16-scenario benchmark, validated through ArduPilot SITL) is a
 > separate, **classical** stack — no AI, no models, nothing to download. See
-> [`common/L5.md`](common/L5.md) to reproduce it and run it on your own vehicle.
+> [`common/L5.md`](common/L5.md) to run it on your own vehicle.
 
 ## Cloud vs local SSH control
 

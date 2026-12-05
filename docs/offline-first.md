@@ -6,7 +6,7 @@ chat) over a direct AP-mode HTTPS connection to the drone - no other box
 involved at all.
 
 There is a second, different offline option: a **Ground Control Station**
-(see `gcs/README.md`) - a separate PC/Mac/NVIDIA Thor on the network running
+(see `docs/control-plane.md`) - a separate PC/Mac/NVIDIA Thor on the network running
 a real LLM (Ollama/vLLM) and the same MQTT/REST flow as the cloud path (see
 `COMMAND_FLOW.md`), just pointed at a local model instead of Bedrock. Use
 this doc's phone-hosted path when there's no other hardware and only

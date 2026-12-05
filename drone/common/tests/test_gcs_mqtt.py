@@ -2,7 +2,7 @@
 Unit/integration tests for drone/common/gcs_mqtt.py's PahoMqttAdapter - the
 control_plane: gcs counterpart of daemon.py's AWS IoT mqtt_connection, used
 when a drone points at a local Ground Control Station instead of the cloud
-(see eco/gcs/README.md).
+(see docs/control-plane.md in the eco repo).
 
 Exercises the adapter against a REAL mosquitto broker (subprocess), the same
 way daemon.py actually calls it: connect().result(), subscribe(...).result(),

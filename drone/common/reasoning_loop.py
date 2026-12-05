@@ -3217,8 +3217,9 @@ class MissionLoop:
         # could possibly land near the target, so the delivery beat could only
         # ever have succeeded by accident.
         #
-        # This is deterministic weapons-style geometry, not the model flying:
-        # the model decides WHETHER and at WHOM, this decides WHEN to let go,
+        # This is deterministic release geometry, as for a parcel drop, not the
+        # model flying: the model decides WHETHER and to WHOM to deliver, this
+        # decides WHEN to let go,
         # exactly as labelled in the plan. The target is re-checked at 2 Hz all
         # the way in, so if it disappears — into the tunnel, say — the run is
         # abandoned with the payload still aboard.

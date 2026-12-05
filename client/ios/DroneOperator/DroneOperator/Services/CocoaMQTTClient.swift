@@ -2,7 +2,7 @@ import Foundation
 import CocoaMQTT
 
 /// Local Ground Control Station transport (control_plane: gcs, see
-/// eco/gcs/README.md) - plain TCP (or TLS with a self-signed CA) to a
+/// docs/control-plane.md) - plain TCP (or TLS with a self-signed CA) to a
 /// mosquitto broker, authenticated with GCSSettings.shared.pairingToken
 /// instead of AWS IoT's SigV4/Cognito flow. AWS IoT's own SDK is
 /// SigV4/WebSocket-only and can't point at an arbitrary broker, which is why

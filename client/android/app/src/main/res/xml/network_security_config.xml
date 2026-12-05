@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   GCS (Ground Control Station) mode talks to a box on the operator's local
-  network over plain HTTP (see eco/gcs/README.md - the GCS's own HTTP API has
+  network over plain HTTP (see docs/control-plane.md in the eco repo - the GCS's own HTTP API has
   no TLS option by default). Android blocks cleartext traffic app-wide by
   default since API 28, so without this config ApiClient's GCS-mode calls
   fail with a NetworkSecurityException, not a normal/debuggable connection

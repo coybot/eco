@@ -28,7 +28,7 @@ packages:
     url: https://github.com/aws-amplify/aws-sdk-ios-spm
     from: "2.36.0"
   # GCS (Ground Control Station) control plane, see Services/CocoaMQTTClient.swift
-  # and eco/gcs/README.md - AWS IoT's own SDK is SigV4/WebSocket-only and
+  # and docs/control-plane.md - AWS IoT's own SDK is SigV4/WebSocket-only and
   # can't point at an arbitrary local broker.
   CocoaMQTT:
     url: https://github.com/emqx/CocoaMQTT

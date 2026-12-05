@@ -71,9 +71,8 @@ The template name **must** be `DroneFleetProvisioning` — it's hardcoded in
 IoT create Things on the template's behalf
 (`AWSIoTThingsRegistration` managed policy is the standard starting point),
 and a template body that creates a Thing and attaches your drones' real
-IoT policy (the one `aws/src/drones.py`'s registered devices actually use —
-see `aws/template.yaml`'s `DroneIoTPolicy`, kept private since it's tied to
-your specific deployment):
+IoT policy (the one your registered devices use; it is tied to your
+specific deployment):
 
 ```bash
 aws iot create-provisioning-template \

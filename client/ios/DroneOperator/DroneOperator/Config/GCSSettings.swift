@@ -1,7 +1,7 @@
 import Foundation
 
 /// Which control plane the app talks to: AWS (cloud, the unchanged default)
-/// or a local Ground Control Station (see eco/gcs/README.md) - a PC, Mac, or
+/// or a local Ground Control Station (see docs/control-plane.md in the eco repo) - a PC, Mac, or
 /// NVIDIA Thor on the same network running its own models instead of Bedrock.
 enum ControlPlane: String, Codable {
     case cloud
@@ -32,11 +32,11 @@ final class GCSSettings {
     var host: String {
         didSet { UserDefaults.standard.set(host, forKey: Keys.host) }
     }
-    /// The GCS's HTTP API port (gcs/config.yaml's http.port, default 8080).
+    /// The GCS's HTTP API port (the GCS's http.port setting, default 8080).
     var httpPort: Int {
         didSet { UserDefaults.standard.set(httpPort, forKey: Keys.httpPort) }
     }
-    /// The GCS's mosquitto broker port (gcs/config.yaml's mqtt.port, default 1883).
+    /// The GCS's mosquitto broker port (the GCS's mqtt.port setting, default 1883).
     var mqttPort: Int {
         didSet { UserDefaults.standard.set(mqttPort, forKey: Keys.mqttPort) }
     }

@@ -16,7 +16,7 @@ files are copied flat into `~/drone-api/`, see
 Connection itself is lazy and implicit — the first SDK call that needs the
 flight controller connects automatically, reading `serial_port`/`baud_rate`
 from `config.yaml` (or `COYBOT_SDK_SERIAL_PORT`/`COYBOT_SDK_BAUD_RATE` env
-overrides — see [`quickstart-aws.md`](quickstart-aws.md)'s SITL note and
+overrides — see
 [`config-reference.md`](config-reference.md)).
 
 ## Arm / disarm / flight

@@ -45,7 +45,7 @@ Request:
 - `ssid`: required, max 32 characters.
 - `password`: required, 8–63 characters (WPA2 range).
 - `user_id`: optional — identifies who's claiming the drone (AWS mode; used
-  for ownership checks in `aws/src/drones.py`).
+  for ownership checks in the cloud).
 
 Responses: `401` if the Bearer token doesn't match the hotspot password,
 `400` for a missing/invalid field, `200` on success.
@@ -54,6 +54,5 @@ Responses: `401` if the Bearer token doesn't match the hotspot password,
 
 Once connected to real WiFi, the drone registers with whichever control
 plane `config.yaml`'s `control_plane` key selects — `POST /drones` against
-either the cloud API Gateway or a local GCS (see
-[`control-plane.md`](control-plane.md) and
-[`api-reference.md`](api-reference.md)).
+either the cloud API or a local GCS (see
+[`control-plane.md`](control-plane.md)).

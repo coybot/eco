@@ -1,0 +1,26 @@
+name: sdk-tests
+
+# Unit tests for the drone SDK (drone/common/tests). Pure Python: no hardware,
+# no cloud credentials. Checks out under a folder named "eco" because some tests
+# import `eco.drone...` as a package.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "drone/**"
+      - "pyproject.toml"
+      - ".github/workflows/sdk-tests.yml"
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: eco
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e "eco[dev]"
+      - run: python -m pytest eco/drone/common/tests -q
