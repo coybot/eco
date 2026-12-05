@@ -74,4 +74,12 @@ place a copy you were given:
 python setup_models.py --depthnav-onnx /path/to/depthnav_small_yaw.onnx
 ```
 
+The multirotor fine-tune (`small_yaw` trained further on ArduCopter's fitted response,
+`drone/sim/results/depthnav/FINETUNE.md`) goes next to it under its own name and is
+selected with `controller: {type: depthnav, onnx: models/depthnav_small_yaw_mr.onnx}`:
+
+```bash
+python setup_models.py --depthnav-onnx /path/to/depthnav_small_yaw_mr.onnx --depthnav-name depthnav_small_yaw_mr.onnx
+```
+
 It needs a forward-facing depth camera. Results: `drone/sim/results/depthnav/RESULTS.md`.

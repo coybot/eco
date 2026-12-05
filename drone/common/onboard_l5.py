@@ -227,13 +227,15 @@ def build_observation(agent: Agent, pose: Pose, scan: np.ndarray,
     )
 
 
-def _agent_snapshot(agent: Agent, pose: Pose, min_scan: float) -> AgentSnapshot:
+def _agent_snapshot(agent: Agent, pose: Pose, min_scan: float,
+                    low_alt_guard: bool = True) -> AgentSnapshot:
     return AgentSnapshot(
         id=agent.id, pos=[float(x) for x in pose.pos_enu],
         vel=[float(x) for x in pose.vel_enu],
         goal=(None if agent.goal is None else [float(x) for x in agent.goal]),
         alive=True, sensor_ok=pose.sensor_ok, confidence=pose.loc_confidence,
         vclass=agent.vclass.name, min_scan_dist=min_scan,
+        low_alt_guard=low_alt_guard,
         **snapshot_caps(agent.vclass),
     )
 
@@ -277,6 +279,12 @@ class OnboardL5Runtime:
         # non-default depthnav policy, depthnav_policy.DepthnavController). Any callable
         # (agent, obs) -> action of the class's shape will do.
         self.controller = controller if controller is not None else reactive_goto_controller()
+        # A controller that holds its own altitude floor and flies low on purpose sets
+        # `owns_altitude_floor = True` (depthnav_policy.DepthnavController does). The smart
+        # layer's low-altitude climb guard is then off for this vehicle, so it cannot pull
+        # the aircraft up into the obstacle the controller is ducking under. The potential
+        # field has no such attribute: its smart layer is unchanged.
+        self.smart_low_alt_guard = not bool(getattr(self.controller, "owns_altitude_floor", False))
         self.smart = RuleBasedSmart() if use_smart else None
         # Optional: the goal comes from the allocator each tick, and its messages go out
         # over team_link (a team_link.TeamLink, or anything with its public API). With
@@ -318,7 +326,8 @@ class OnboardL5Runtime:
 
         # Fleet advisor: build the world state this agent can see, tick, apply own directives.
         if self.smart is not None:
-            snaps = [_agent_snapshot(self.agent, pose, obs.min_clearance)]
+            snaps = [_agent_snapshot(self.agent, pose, obs.min_clearance,
+                                     low_alt_guard=self.smart_low_alt_guard)]
             snaps += [_peer_snapshot(p) for p in peers]
             ws = WorldState(
                 t=0.0, agents=snaps, targets=[], interventions=0,

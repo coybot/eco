@@ -10,6 +10,7 @@ Usage:
   python setup_models.py --qwen3-vl-32b      # Qwen3-VL 30B for AGX 64GB
   python setup_models.py --setup-device --variant <nano|nx|agx32|agx64>
   python setup_models.py --depthnav-onnx PATH # place a local depthnav avoidance policy ONNX
+                                             #   (--depthnav-name depthnav_small_yaw_mr.onnx: the fine-tune)
   python setup_models.py --rfdetr-onnx /path/to/rfdetr_nano_visdrone.onnx   # local copy, not hosted
 
 All VLM outputs are written as vlm.gguf and vlm_mmproj.gguf in the current directory.
@@ -303,7 +304,7 @@ def nav_policies(models_dir: Path, vehicles: list[str] | None = None) -> None:
 DEPTHNAV_ONNX = "depthnav_small_yaw.onnx"
 
 
-def depthnav_onnx(models_dir: Path, src: str) -> None:
+def depthnav_onnx(models_dir: Path, src: str, name: str = DEPTHNAV_ONNX) -> None:
     """Copy a depthnav policy export (drone/training/depthnav_export.py) into place as
     depthnav_small_yaw.onnx, the name depthnav_policy.py looks for. The weights are
     not published; this copies from a local path you were given. Checks the file is a
@@ -321,7 +322,10 @@ def depthnav_onnx(models_dir: Path, src: str) -> None:
             sys.exit(1)
     except ImportError:
         print("onnxruntime not installed: copying without checking the graph")
-    dest = models_dir / DEPTHNAV_ONNX
+    if Path(name).name != name or not name.endswith(".onnx"):
+        print(f"--depthnav-name: {name!r} must be a plain *.onnx file name")
+        sys.exit(1)
+    dest = models_dir / name
     if dest.resolve() != src_p:
         shutil.copy2(src_p, dest)
     print(f"Saved {dest}")
@@ -424,6 +428,9 @@ def main() -> None:
     parser.add_argument("--depthnav-onnx", type=str, metavar="PATH",
                         help="Copy a depthnav policy ONNX (from drone/training/depthnav_export.py) "
                              "into place as depthnav_small_yaw.onnx (not published; local file)")
+    parser.add_argument("--depthnav-name", type=str, default=DEPTHNAV_ONNX, metavar="FILE",
+                        help="File name for --depthnav-onnx, e.g. depthnav_small_yaw_mr.onnx "
+                             "for the multirotor fine-tune (default depthnav_small_yaw.onnx)")
     parser.add_argument("--depth-model", action="store_true", help="Download depth model v1 (Depth Anything V2 Small, aerial fine-tuned ONNX)")
     parser.add_argument("--qwen3-vl-2b", action="store_true", help="Small VLM for Nano (7B Q4_K_M)")
     parser.add_argument("--qwen3-vl-8b", action="store_true", help="7B VLM for NX / AGX 32GB")
@@ -450,7 +457,7 @@ def main() -> None:
     if args.nav_policies is not None:
         nav_policies(models_dir, args.nav_policies or None)
     if args.depthnav_onnx:
-        depthnav_onnx(models_dir, args.depthnav_onnx)
+        depthnav_onnx(models_dir, args.depthnav_onnx, args.depthnav_name)
     if args.depth_model:
         depth_model(models_dir)
     if args.qwen3_vl_2b:
