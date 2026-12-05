@@ -193,6 +193,7 @@ class Leveller:
         self.max_gyro_std, self.max_gyro_mean = max_gyro_std, max_gyro_mean   # rad/s (mean allows MEMS bias)
         self.max_accel_dev, self.max_accel_std = max_accel_dev, max_accel_std  # m/s^2
         self.buf = collections.deque()
+        self.stats = None     # (gyro std max, |gyro mean|, | |accel mean| - g |, accel std max) of the last check
 
     def add(self, s: ImuSample):
         self.buf.append((s.t_ns, np.asarray(s.gyro, float), np.asarray(s.accel, float)))
@@ -206,9 +207,10 @@ class Leveller:
         g = np.array([b[1] for b in self.buf])
         a = np.array([b[2] for b in self.buf])
         mean = a.mean(axis=0)
-        if (g.std(axis=0).max() > self.max_gyro_std or np.linalg.norm(g.mean(axis=0)) > self.max_gyro_mean
-                or abs(np.linalg.norm(mean) - GRAVITY) > self.max_accel_dev
-                or a.std(axis=0).max() > self.max_accel_std):
+        self.stats = (float(g.std(axis=0).max()), float(np.linalg.norm(g.mean(axis=0))),
+                      float(abs(np.linalg.norm(mean) - GRAVITY)), float(a.std(axis=0).max()))
+        if (self.stats[0] > self.max_gyro_std or self.stats[1] > self.max_gyro_mean
+                or self.stats[2] > self.max_accel_dev or self.stats[3] > self.max_accel_std):
             return None
         return -mean / np.linalg.norm(mean)
 
@@ -244,9 +246,11 @@ class CuvslamVio:
                                              enable_landmarks_export=False)
         if warm_up:
             cuvslam.warm_up_gpu()
+        self._cfg, self._level_window_s = cfg, level_window_s
         self.tracker = cuvslam.Tracker(self._build_rig(rig), cfg)
         self.R_left_imu = np.asarray(rig.T_left_imu, float)[:3, :3]
         self.leveller = Leveller(level_window_s)
+        self.hover_leveller = None    # after restart(): see there
         self.continuity_m, self.continuity_deg = continuity_m, continuity_deg
         # cuVSLAM's pose covariance is the uncertainty of the pose relative to the
         # start, and before its IMU initialises it grows without bound on a vehicle
@@ -301,6 +305,32 @@ class CuvslamVio:
         r.imus = [imu]
         return r
 
+    def restart(self):
+        """Drop the tracker and start a new one: a new world, levelled again
+        (still IMU, else cuVSLAM's gravity once its IMU has initialised). The
+        first pose after it is flagged RESET with reset_counter + 1. Call from
+        the thread that calls track(). vio_handover asks for this (control
+        datagram VIO_CMD_RESTART) once the camera has climbed clear of the
+        ground: a track started near the ground stays mis-scaled."""
+        self.tracker = self.cuvslam.Tracker(self._build_rig(self.rig), self._cfg)
+        self.leveller = Leveller(self._level_window_s)
+        # In flight the IMU is never still enough for the strict leveller, and
+        # cuVSLAM's own gravity needs motion to initialise (none in a hover: in
+        # SITL it never came within 15 s). So after a restart the world may also
+        # be levelled from a 1 s IMU average while roughly hovering: the mean
+        # specific force is gravity to within the mean acceleration
+        # (0.1 m/s^2 -> 0.6 deg). The gyro's spread is not checked: rotor
+        # vibration makes it large in any hover (SITL's: 1.8-1.9 rad/s std with
+        # a 0.04-0.09 rad/s mean); its mean says whether the aircraft is turning.
+        self.hover_leveller = Leveller(window_s=1.0, max_gyro_std=math.inf, max_gyro_mean=0.25,
+                                       max_accel_dev=0.6, max_accel_std=1.5)
+        self.R_L_w = self.p0_w = self.levelled_by = None
+        self._was_lost = False
+        self._last_good = None
+        self._prev_p.clear()
+        self._pending_reset = True
+        self.stats['restarts'] += 1
+
     # -- input ---------------------------------------------------------------
     def add_imu(self, s: ImuSample) -> bool:
         # cuVSLAM: IMU and frames in non-decreasing time order, frames strictly increasing
@@ -309,6 +339,8 @@ class CuvslamVio:
             return False
         self._last_imu_ns = s.t_ns
         self.leveller.add(s)
+        if self.hover_leveller is not None:
+            self.hover_leveller.add(s)
         if self.inertial:
             m = self.cuvslam.ImuMeasurement()
             m.timestamp_ns = int(s.t_ns)
@@ -338,7 +370,10 @@ class CuvslamVio:
         out.raw_world_from_rig = T_w_rig
         if self.R_L_w is None and not self._level(T_w_rig):
             self.stats['waiting_level'] += 1
-            out.why = 'waiting to level (keep the camera still)'
+            hl = self.hover_leveller
+            out.why = ('waiting to level (keep the camera still)' if hl is None or hl.stats is None else
+                       'waiting to level in flight: gyro std %.3f, |gyro mean| %.3f rad/s, accel dev %.2f, '
+                       'std %.2f m/s^2' % hl.stats)
             return out
         if self._was_lost:
             self._check_continuity(T_w_rig)
@@ -373,9 +408,13 @@ class CuvslamVio:
             g_rig, how = self.R_left_imu @ g_imu, 'still IMU'
         else:
             g = self.tracker.get_last_gravity() if self.inertial else None
-            if g is None:
+            g_hover = None if self.hover_leveller is None else self.hover_leveller.gravity_imu()
+            if g is not None:
+                g_rig, how = np.asarray(g, float), "cuVSLAM's gravity estimate"
+            elif g_hover is not None:
+                g_rig, how = self.R_left_imu @ g_hover, 'IMU average in flight'
+            else:
                 return False
-            g_rig, how = np.asarray(g, float), "cuVSLAM's gravity estimate"
         g_w = R_w_rig @ (g_rig / np.linalg.norm(g_rig))
         self.R_L_w = level_rotation(g_w, R_w_rig @ np.array([0.0, 0.0, 1.0]),
                                     R_w_rig @ np.array([0.0, -1.0, 0.0]))
@@ -474,6 +513,44 @@ class UdpPoseSender:
 # =============================================================================
 
 Item = Union[ImuSample, StereoFrame]
+
+
+class ControlListener:
+    """Receives the daemon's control datagrams (vio_bridge VIO_CTL_FORMAT) on
+    127.0.0.1:port. pending() returns the commands that arrived since the last
+    call; the tracking loop acts on them between frames."""
+
+    def __init__(self, port: int):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(('127.0.0.1', int(port)))
+        self.sock.setblocking(False)
+        self.port = self.sock.getsockname()[1]
+
+    def pending(self) -> List[tuple]:
+        out = []
+        while True:
+            try:
+                data = self.sock.recv(64)
+            except (BlockingIOError, InterruptedError):
+                return out
+            except OSError:
+                return out
+            try:
+                out.append(vb.decode_vio_control(data))
+            except ValueError as e:
+                _log(f"control: dropped {e}")
+
+    def close(self):
+        self.sock.close()
+
+
+def apply_control(vio: 'CuvslamVio', control: Optional[ControlListener]):
+    if control is None:
+        return
+    for cmd, rid in control.pending():
+        if cmd == vb.VIO_CMD_RESTART:
+            vio.restart()
+            _log(f"tracker restarted (request {rid}); levelling again")
 
 
 class ImuCombiner:
@@ -746,7 +823,8 @@ class EurocSource:
 # =============================================================================
 
 def run(source, vio: CuvslamVio, sender: UdpPoseSender, stop: threading.Event,
-        status_every_s: float = 10.0, on_pose=None) -> collections.Counter:
+        status_every_s: float = 10.0, on_pose=None,
+        control: Optional[ControlListener] = None) -> collections.Counter:
     last_status = time.monotonic()
     last_why = None
     ms = []
@@ -754,6 +832,7 @@ def run(source, vio: CuvslamVio, sender: UdpPoseSender, stop: threading.Event,
         if isinstance(it, ImuSample):
             vio.add_imu(it)
             continue
+        apply_control(vio, control)
         p = vio.track(it)
         sender.send(p)
         if on_pose is not None:
@@ -790,6 +869,8 @@ def main(argv=None):
     ap.add_argument('--max-seconds', type=float)
     ap.add_argument('--as-fast', action='store_true', help="EuRoC: do not pace on the wall clock")
     ap.add_argument('--port', type=int, help="UDP port on 127.0.0.1 (default: vio.udp_port or 14660)")
+    ap.add_argument('--control-port', type=int,
+                    help="control datagrams in (default: vio.handover.control_port or port + 1; 0 = none)")
     ap.add_argument('--serial', help="D435i serial (default: vio.sidecar.camera_serial)")
     ap.add_argument('--stereo-only', action='store_true', help="no IMU in the tracker (not for flight)")
     ap.add_argument('--sync-sba', action='store_true', help="bundle adjustment on the tracking thread")
@@ -817,15 +898,22 @@ def main(argv=None):
     _log(f"cuVSLAM {vio.cuvslam.get_version()[0]}, {'stereo-inertial' if vio.inertial else 'stereo'}, "
          f"{'async' if async_sba else 'sync'} SBA -> UDP 127.0.0.1:{port}")
     sender = UdpPoseSender(port)
+    cport = a.control_port if a.control_port is not None else int(
+        (cfg.get('handover') or {}).get('control_port', port + 1))
+    control = ControlListener(cport) if cport else None
+    if control is not None:
+        _log(f"control datagrams on 127.0.0.1:{control.port}")
     stop = threading.Event()
     import signal
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     try:
-        stats = run(src, vio, sender, stop)
+        stats = run(src, vio, sender, stop, control=control)
     except KeyboardInterrupt:
         stats = vio.stats
     finally:
         src.close()
+        if control is not None:
+            control.close()
     _log(f"done: {dict(stats)}")
     return 0
 

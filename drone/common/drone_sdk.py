@@ -186,16 +186,24 @@ _fc_heartbeat = None
 # Latest reading from an UPWARD rangefinder, for the same reason: pymavlink
 # keeps one DISTANCE_SENSOR per system, and the downward ones would hide it.
 _upward_range = None
+# ... and from a DOWNWARD one (vio_handover's camera height above the ground):
+# the newest of any, and the newest per DISTANCE_SENSOR.id (ArduPilot sends the
+# RNGFNDn instance, 0-based: GCS_Common.cpp send_distance_sensor).
+_downward_range = None
+_downward_ranges = {}
 
 
 def _on_message(conn, msg):
     """pymavlink message hook: runs for every message any thread parses."""
-    global _fc_heartbeat, _upward_range
+    global _fc_heartbeat, _upward_range, _downward_range
     try:
         t = msg.get_type()
         if t == 'DISTANCE_SENSOR':
             if msg.orientation == UPWARD:
                 _upward_range = msg
+            elif msg.orientation == DOWNWARD:
+                _downward_range = msg
+                _downward_ranges[msg.id] = msg
         elif t == 'HEARTBEAT':
             if (_px4.is_fc_autopilot(msg.autopilot)
                     and msg.get_srcSystem() == getattr(conn, 'target_system', msg.get_srcSystem())):
@@ -1329,6 +1337,20 @@ def get_position():
 # logged "CEILING GUARD: 0.39m clearance - holding altitude" and kept
 # re-issuing a hold at the current altitude while takeoff tried to climb.
 UPWARD = 24  # MAV_SENSOR_ROTATION_PITCH_90
+DOWNWARD = 25  # MAV_SENSOR_ROTATION_PITCH_270
+
+
+def get_downward_range(max_age_s=0.5, sensor_id=None):
+    """Newest downward rangefinder reading in metres, or None if there is none
+    younger than max_age_s. Reads the cache only (whoever reads the link fills
+    it). Beyond the sensor's range it returns the maximum (at least that high).
+    sensor_id: only that DISTANCE_SENSOR.id (RNGFNDn instance, 0-based); None
+    takes the newest of any downward sensor."""
+    msg = _downward_range if sensor_id is None else _downward_ranges.get(sensor_id)
+    if msg is None or time.time() - getattr(msg, '_timestamp', 0) > max_age_s:
+        return None
+    cm = min(msg.current_distance, msg.max_distance) if msg.max_distance else msg.current_distance
+    return cm / 100.0
 
 
 def _is_upward(msg):

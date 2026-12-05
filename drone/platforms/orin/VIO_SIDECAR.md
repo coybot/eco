@@ -74,13 +74,61 @@ cuVSLAM is under the NVIDIA Community License.
    - `VISO_DELAY_MS`: the pipeline latency. Read `latencyMs` in the heartbeat
      and add the camera's exposure-to-host delay.
 
+## Near-ground handover (take off and land on optical flow)
+
+The VIO is not usable when the camera is near the ground. A track that starts
+with the camera below about 0.6 m stays mis-scaled after the climb. The D435i
+on the quadcopter is about 0.25 m above the ground when landed. So the
+aircraft takes off and lands on another source and uses the VIO only higher up.
+See `drone/sim/results/vio_cuvslam/RESULTS.md`, bars (c), (c2) and (c3). In SITL
+(c2) passed 4 of 4 runs with the camera 0.25 m above the ground at rest.
+
+How it works (`drone/common/vio_handover.py`):
+
+- EKF source set 1 is optical flow, rangefinder, baro and compass. Set 1 is
+  the FC's boot default.
+- EKF source set 2 is the VIO.
+- Above 1.5 m camera height, the daemon restarts the sidecar's tracker. Then it
+  waits 2.0 s for a healthy VIO whose speed agrees with the EKF's. Then it
+  aligns the VIO's world to the EKF's position and heading, and selects set 2.
+- Below 1.0 m camera height, the daemon selects set 1.
+- When the VIO is unhealthy, the daemon selects set 1 at once.
+
+Prerequisites:
+
+- **The ARK Flow** (DroneCAN optical flow and rangefinder) on the Cube Orange
+  CAN1 port. Fit it and calibrate it with `FLOW_SENSOR.md`. Without a flow
+  sensor, set 1 has no horizontal source. Take-off and landing are then ALT_HOLD-grade.
+- The ARK rangefinder as RNGFND1 (`RNGFND1_ORIENT 25`). The companion reads
+  only DISTANCE_SENSOR id 0 (`vio.handover.rangefinder_id: 0`).
+
+To set it up:
+
+1. Fit and calibrate the ARK Flow. Do sections 1 to 6 of `FLOW_SENSOR.md`.
+2. Make sure that the FC has `params/gps_denied_extnav.param`,
+   `params/ark_flow_dronecan.param` and `params/gps_denied_vio_handover.param`.
+   Do not apply `params/gps_denied_flow_fallback.param` as well.
+3. Make sure that `FLOW_TYPE` is 6 and `RNGFND1_TYPE` is 24.
+4. Put the aircraft on the ground. Measure the camera's height above the
+   ground. Read DISTANCE_SENSOR id 0 (RNGFND1) in the GCS.
+5. In `config.yaml`, set `vio.handover.enabled: true`. Set
+   `vio.handover.rangefinder_to_camera_m` to the camera height minus the
+   rangefinder reading. Keep `vio.handover.rangefinder_id` at 0.
+6. Leave `vio.fallback` and `vio.fallback_source_set` unset. The handover selects the sets itself.
+7. Restart `drone-api`. The heartbeat `vio.handover` block shows the state,
+   the source set and the camera height.
+8. Do a hover test at 3 m. Check that `vio.handover.state` is `vio` and the
+   source set is 2. Descend. Check that the source set is 1 below 1.0 m
+   camera height.
+
 ## Before the first flight (not done in simulation)
 
 - Fit the IMU noise (`vio.sidecar.imu_noise`) with an Allan-variance run of
   this camera on this airframe, motors spinning. The defaults are datasheet
   values times 5.
 - The sidecar levels its world from a still IMU, so start it with the
-  aircraft still on the ground.
+  aircraft still on the ground. After a handover restart in flight it levels
+  from a 1 s IMU average. Hover still for 2 s at the handover height.
 - On the ground, check the heartbeat: `vio.healthy` true, `quality` near 100.
 - Walk the aircraft by hand 2 m forward and check the FC's local position x
   grows by about 2.

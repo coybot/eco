@@ -1,0 +1,92 @@
+# ARK Flow (PAW3902 optical flow + AFBR-S50LV85D rangefinder, DroneCAN) on the
+# quadcopter's Cube Orange CAN1 port - ArduCopter 4.7.1.
+#
+# Apply order: gps_denied_extnav.param, THIS FILE, gps_denied_vio_handover.param.
+# Reboot the FC after applying: CAN_P1_DRIVER, FLOW_TYPE and RNGFND1_TYPE are read
+# at boot. Fitting and setup procedure: ../FLOW_SENSOR.md.
+#
+# This file owns the sensor (CAN, FLOW_*, RNGFND1_*). gps_denied_vio_handover.param
+# owns the EKF source sets that use it (set 1 = this flow + rangefinder, baro,
+# compass) and sets no sensor params itself.
+#
+# Every name, value, unit and range below was read from the Copter-4.7.1 source,
+# not from memory:
+#   [CANI] libraries/AP_CANManager/AP_CANIfaceParams.cpp
+#   [CAND] libraries/AP_CANManager/AP_CANManager_CANDriver_Params.cpp
+#   [HW]   libraries/AP_HAL_ChibiOS/hwdef/CubeOrange/hwdef.inc
+#   [FLOW] libraries/AP_OpticalFlow/AP_OpticalFlow.cpp
+#   [HF]   libraries/AP_OpticalFlow/AP_OpticalFlow_HereFlow.cpp (the DroneCAN flow backend)
+#   [RNG]  libraries/AP_RangeFinder/AP_RangeFinder_Params.cpp
+#   [RDC]  libraries/AP_RangeFinder/AP_RangeFinder_DroneCAN.cpp
+#   [EKF]  libraries/AP_NavEKF3/AP_NavEKF3_Measurements.cpp, AP_NavEKF3_core.h
+# and for the sensor side, the ARK Flow's PX4 DroneCAN firmware (PX4 v1.17.0,
+# boards/ark/can-flow):
+#   [PX4R] src/drivers/uavcannode/Publishers/RangeSensorMeasurement.hpp
+#   [PX4A] src/drivers/distance_sensor/broadcom/afbrs50/AFBRS50.cpp
+# Comments must start a line (AP_Param::parse_param_line).
+#
+# MEASURE = a placeholder. Measure it on the aircraft and replace the value.
+
+# ---- CAN1 (Cube Orange CAN1 = PD0/PD1 [HW :139-140]) -------------------------------
+# CAN_P1_DRIVER 1 = the first driver on CAN port 1; 0 = disabled. RebootRequired [CANI :23-29]
+CAN_P1_DRIVER 1
+# CAN_P1_BITRATE in bit/s; 1000000 is the 4.7.1 default and the DroneCAN rate [CANI :31-36]
+CAN_P1_BITRATE 1000000
+# CAN_D1_PROTOCOL 1 = DroneCAN (the default) [CAND :27-34]
+CAN_D1_PROTOCOL 1
+
+# ---- Optical flow -------------------------------------------------------------------
+# FLOW_TYPE: 0 None, 1 PX4Flow, 2 Pixart, 3 Bebop, 4 CXOF, 5 MAVLink, 6 DroneCAN,
+# 7 MSP, 8 UPFLOW, 10 SITL. RebootRequired [FLOW :26-33].
+# The DroneCAN backend takes the first node that sends flow and ignores all others
+# [HF :46-49]: fit one DroneCAN flow sensor only. FLOW_ADDR is not used by it.
+FLOW_TYPE 6
+# FLOW_ORIENT_YAW in cdeg, -17999..18000 [FLOW :51-58]. 0 = the sensor's X axis
+# points forward. The ARK hardware page says: connectors to the back of the
+# vehicle. Fit it that way, then do the rotation check in FLOW_SENSOR.md.
+FLOW_ORIENT_YAW 0
+# FLOW_POS_X/Y/Z in m, -5..5, body frame from the CG: X forward, Y right, Z down
+# [FLOW :60-83]. MEASURE (the lens centre).
+FLOW_POS_X 0
+FLOW_POS_Y 0
+FLOW_POS_Z 0
+# FLOW_FXSCALER / FLOW_FYSCALER (-800..800, 0 = nominal) [FLOW :35-49]: not set
+# here. The in-flight FlowCal writes them (FLOW_SENSOR.md).
+
+# ---- Rangefinder: the ARK Flow's AFBR-S50, as RNGFND1 --------------------------------
+# It must be RNGFND1 or RNGFND2: EKF3 reads only the first two downward rangefinder
+# instances (DOWNWARD_RANGEFINDER_MAX_INSTANCES 2 [EKF core.h :115]; readRangeFinder
+# [EKF Measurements :40-45]). THIS OVERWRITES RNGFND1: the quadcopter already has
+# two downward rangefinders (RNGFND1/2_ORIENT 25, drone/common/drone_sdk.py).
+# Record their RNGFND1_* and RNGFND2_* first (FLOW_SENSOR.md, step 1).
+# RNGFND1_TYPE 24 = DroneCAN [RNG :14-68]
+RNGFND1_TYPE 24
+# RNGFND1_ADDR must equal the sensor_id the node sends [RDC :31-35]. The ARK's PX4
+# firmware sends its publisher instance, 0 for the one rangefinder [PX4R :78].
+RNGFND1_ADDR 0
+# RNGFND1_ORIENT 25 = Down [RNG :184-189]
+RNGFND1_ORIENT 25
+# RNGFND1_MIN / RNGFND1_MAX in m [RNG :101-115]. MAX 30 m: the AFBR-S50LV85D's
+# range in the ARK firmware (max_distance 30 [PX4A]) and the ARK page ("typically
+# up to 30 m"). MIN 0.08 m: the ARK page gives 80 mm as the flow sensor's minimum,
+# and flow is the reason this rangefinder is here. (PX4A reports 0 m.)
+RNGFND1_MIN 0.08
+RNGFND1_MAX 30
+# RNGFND1_GNDCLR in m, 0.05..1.5, default 0.10: the reading with the aircraft on the
+# ground [RNG :142-149]. MEASURE.
+RNGFND1_GNDCLR 0.10
+# RNGFND1_POS_X/Y/Z in m, -5..5 [RNG :159-182]. The rangefinder is on the same board
+# as the flow sensor: use the FLOW_POS_* values. MEASURE.
+RNGFND1_POS_X 0
+RNGFND1_POS_Y 0
+RNGFND1_POS_Z 0
+
+# Not set here, on purpose:
+# * RNGFND2_*: keep or remove the second downward sensor by hand (FLOW_SENSOR.md,
+#   step 1). EKF3 fuses both instances; the companion reads only RNGFND1
+#   (config.yaml vio.handover.rangefinder_id 0).
+# * EK3_RNG_USE_HGT stays -1 (off): height stays on the barometer in both source
+#   sets, so a set switch never steps the height.
+# * EK3_FLOW_DELAY stays at the default 10 ms [AP_NavEKF3.cpp :339, FLOW_MEAS_DELAY].
+# * Node params on the ARK itself (set with the DroneCAN GUI Tool or Mission
+#   Planner's DroneCAN page): CANNODE_TERM 1 if the ARK is the last node on CAN1.

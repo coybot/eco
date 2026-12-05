@@ -1,9 +1,10 @@
 # Optical-flow fallback for GPS-denied flight - quadcopter, ArduCopter 4.7.1.
 #
-# Apply AFTER gps_denied_extnav.param (this file only adds source set 2 and the
-# flow sensor). Source set 1 = VIO (ExternalNav); source set 2 = optical flow for
-# horizontal velocity + barometer for height, with the downward rangefinder the EKF
-# needs to scale flow. Reboot the FC after applying (FLOW_TYPE is read at boot).
+# Apply order: gps_denied_extnav.param, ark_flow_dronecan.param (the flow sensor and
+# rangefinder), THIS FILE (source set 2 only). Source set 1 = VIO (ExternalNav);
+# source set 2 = optical flow for horizontal velocity + barometer for height, with
+# the downward rangefinder the EKF needs to scale flow. Reboot the FC after applying.
+# For take-off and landing on flow, use gps_denied_vio_handover.param instead.
 #
 # Switching between the sets, any of:
 #   * an RC switch: RCx_OPTION 90 "EKF Source Set" - low = set 1, middle = set 2,
@@ -12,8 +13,12 @@
 #     yourself (e.g. RC8_OPTION 90) - writing one blindly could clobber an existing
 #     aux function.
 #   * MAVLink MAV_CMD_SET_EKF_SOURCE_SET (42007), param1 = 1..3
-#     (GCS_Common.cpp handle_command_set_ekf_source_set): drone_sdk._set_ekf_source_set(n),
-#     or VioBridge(fallback_source_set=2) to switch automatically when the VIO is lost.
+#     (GCS_Common.cpp handle_command_set_ekf_source_set): drone_sdk._set_ekf_source_set(n).
+#   * The companion, automatically: config.yaml vio.fallback (or vio.fallback_source_set 2)
+#     runs vio_handover.VioFallback. It selects set 2 when the VIO goes unhealthy, sets
+#     the VIO's anchor while the EKF is on flow, then selects set 1 again
+#     (auto_return, default on). With auto_return off it sets the anchor and waits
+#     for the RC switch or the command above.
 #
 # Sources: [SRC] libraries/AP_NavEKF/AP_NavEKF_Source.cpp; [FLOW]
 # libraries/AP_OpticalFlow/AP_OpticalFlow.cpp; [WIKI-SRC]
@@ -21,13 +26,10 @@
 # exactly this: SRC1 ExternalNav, SRC2 POSXY 0 / VELXY 5).
 # Comments must start a line (AP_Param::parse_param_line).
 
-# FLOW_TYPE: 0:None, 1:PX4Flow, 2:Pixart, 3:Bebop, 4:CXOF, 5:MAVLink, 6:DroneCAN,
-# 7:MSP, 8:UPFLOW, 10:SITL [FLOW :30]. REVIEW BEFORE APPLYING: the quadcopter has no
-# dedicated flow sensor today. 5 = MAVLink OPTICAL_FLOW from the companion (e.g.
-# computed from the downward D430's IR stream - NOT implemented in this repo yet).
-# If you fit a sensor, use its type instead. With no flow data, set 2 has no
-# horizontal source and switching to it gives ALT_HOLD-grade flight only.
-FLOW_TYPE 5
+# FLOW_TYPE and the rangefinder: not set here. The quadcopter's flow sensor is the
+# ARK Flow on CAN1; apply ark_flow_dronecan.param (FLOW_TYPE 6, RNGFND1_TYPE 24)
+# before this file. With no flow data, set 2 has no horizontal source and switching
+# to it gives ALT_HOLD-grade flight only.
 
 # EK3_SRC2_POSXY: 0 = None - flow gives velocity only, no position [SRC :66, WIKI-SRC]
 EK3_SRC2_POSXY 0
@@ -37,19 +39,38 @@ EK3_SRC2_VELXY 5
 # height. (2 = RangeFinder is height above whatever is underneath, which steps at
 # every obstacle; the EKF already uses the rangefinder for flow's terrain height.)
 EK3_SRC2_POSZ 1
-# EK3_SRC2_VELZ: 0 = None - flow has no vertical velocity [SRC :87]
+# EK3_SRC2_VELZ: 0 = None - flow has no vertical velocity [SRC :87]. Set 1 (the VIO,
+# gps_denied_extnav.param) has VELZ 0 too, so no set fuses the VIO's vertical velocity
+# (bar (c7): it let a bad tracker drag the EKF height into the ground).
 EK3_SRC2_VELZ 0
 # EK3_SRC2_YAW: 1 = Compass [SRC :94]. ExternalNav yaw is gone when the VIO is,
 # which is why this set exists. Expect a heading reset to the compass at the switch;
 # keep the compass calibrated (indoors near steel it can be badly off).
 EK3_SRC2_YAW 1
 
-# EK3_SRC_OPTIONS bit 1 = AlignExtNavPosWhenUsingOptFlow [SRC :139]: while flying on
-# flow, the inactive ExternalNav position is kept aligned to the EKF's
-# (AP_NavEKF_Source::align_inactive_sources), so switching back to the VIO (set 1)
-# does not jump. Bit 0 (FuseAllVelocities) stays off: VIO and flow velocities would
-# both be fused, and when the VIO goes bad that is exactly what must stop.
-EK3_SRC_OPTIONS 2
+# EK3_SRC_OPTIONS 0: both bits off [SRC :139, "@Bitmask: 0:FuseAllVelocities,
+# 1:AlignExtNavPosWhenUsingOptFlow, 3: UsePerCoreEKFSources"].
+# Bit 0 (FuseAllVelocities) stays off: VIO and flow velocities would both be
+# fused, and when the VIO goes bad that is exactly what must stop.
+# Bit 1 (AlignExtNavPosWhenUsingOptFlow) is off on purpose; the companion owns the
+# VIO's anchor (vio_handover.VioFallback), as in gps_denied_vio_handover.param.
+#   - While set 2 is active, bit 1 moves the VIO position onto the EKF's
+#     [SRC align_inactive_sources :251, AP_VisualOdom_Backend.cpp align_position].
+#     The EKF has drifted on flow and compass by then, so bit 1 copies that drift
+#     onto the VIO (RESULTS.md, "Re-anchor after a dropout").
+#   - Bit 1 moves position only, never yaw. Set 1's yaw is ExternalNav: at the
+#     switch back the EKF heading resets to the VIO's [AP_NavEKF3_Control.cpp :225
+#     yaw_source_reset; AP_NavEKF3_MagFusion.cpp :368 alignYawAngle]. After a
+#     tracker restart the VIO's heading zero is the nose at the restart, so bit 1
+#     alone cannot make that switch safe. The companion anchors position and heading.
+# With bit 1 off, the switch back resets the EKF position to the VIO's
+# [AP_NavEKF3_PosVelFusion.cpp :550 posxy_source_reset, :634 ExtNav reset].
+# Tracker survived (same reset counter): the VIO keeps its world and the flow drift
+# is removed. New reset counter: the companion first anchors the new world onto
+# the EKF, while the EKF is still on flow.
+# With auto_return off, select set 1 by hand only when the companion's VIO health
+# shows fallback state "ready" (the anchor is set).
+EK3_SRC_OPTIONS 0
 
 # Not set here, check by hand:
 # * A downward rangefinder (RNGFNDn_ORIENT 25) must be configured - the quadcopter has

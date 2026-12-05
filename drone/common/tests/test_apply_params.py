@@ -95,8 +95,10 @@ def _values(name):
 def test_extnav_file_sources():
     v = _values("gps_denied_extnav.param")
     assert v['VISO_TYPE'] == 1                                   # MAVLink
-    assert (v['EK3_SRC1_POSXY'], v['EK3_SRC1_VELXY'], v['EK3_SRC1_VELZ'], v['EK3_SRC1_YAW']) == (6, 6, 6, 6)
+    assert (v['EK3_SRC1_POSXY'], v['EK3_SRC1_VELXY'], v['EK3_SRC1_YAW']) == (6, 6, 6)
     assert v['EK3_SRC1_POSZ'] == 1                               # baro
+    assert v['EK3_SRC1_VELZ'] == 0                               # no VIO vertical velocity (bar (c7))
+    assert int(v['EK3_SRC_OPTIONS']) == 0
     # GPS in no set at all (3 = GPS; yaw 2/3 GPS, 8 GSF)
     for n in (1, 2, 3):
         assert v[f'EK3_SRC{n}_POSXY'] != 3 and v[f'EK3_SRC{n}_VELXY'] != 3
@@ -108,11 +110,24 @@ def test_flow_fallback_file_sources():
     v = _values("gps_denied_flow_fallback.param")
     assert (v['EK3_SRC2_POSXY'], v['EK3_SRC2_VELXY'], v['EK3_SRC2_POSZ'], v['EK3_SRC2_VELZ'],
             v['EK3_SRC2_YAW']) == (0, 5, 1, 0, 1)
-    assert int(v['EK3_SRC_OPTIONS']) & 2 and not int(v['EK3_SRC_OPTIONS']) & 1
+    # the companion owns the VIO's anchor: no FC alignment (bit 1), no velocity mixing (bit 0)
+    assert int(v['EK3_SRC_OPTIONS']) == 0
     assert 'EK3_SRC1_POSXY' not in v, "layered on the extnav file, must not redo set 1"
 
 
-@pytest.mark.parametrize("name", ["gps_denied_extnav.param", "gps_denied_flow_fallback.param"])
+def test_handover_file_sources():
+    v = _values("gps_denied_vio_handover.param")
+    assert (v['EK3_SRC1_POSXY'], v['EK3_SRC1_VELXY'], v['EK3_SRC1_POSZ'], v['EK3_SRC1_VELZ']) == (0, 5, 1, 0)
+    assert (v['EK3_SRC2_POSXY'], v['EK3_SRC2_VELXY'], v['EK3_SRC2_POSZ'], v['EK3_SRC2_VELZ'],
+            v['EK3_SRC2_YAW']) == (6, 6, 1, 0, 6)
+    assert int(v['EK3_SRC_OPTIONS']) == 0
+    # VIO vertical velocity in no set at all
+    for n in (1, 2, 3):
+        assert v.get(f'EK3_SRC{n}_VELZ', 0) != 6
+
+
+@pytest.mark.parametrize("name", ["gps_denied_extnav.param", "gps_denied_flow_fallback.param",
+                                  "gps_denied_vio_handover.param", "ark_flow_dronecan.param"])
 def test_param_files_parse_the_way_ardupilot_does(name):
     """AP_Param::parse_param_line skips only lines whose FIRST character is '#',
     and reads NAME then VALUE: an indented or trailing comment would be a
