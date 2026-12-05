@@ -25,7 +25,7 @@ Protocol (one tracked object at a time, which is what follow-me needs):
   RESULTS.md). Both processes are on the same host by design, so nothing is lost.
 
 `box` is x1, y1, x2, y2 in frame pixels; the returned box is the bounding box of EdgeTAM's
-mask, `score` is sigmoid(object score logit) and `lost` is true when the mask is empty or
+mask after stray fragments are dropped (see `mask_box`), `score` is sigmoid(object score logit) and `lost` is true when the mask is empty or
 the object score says the object is not visible.
 
 Run:  python3.10 follow_sot_server.py --edgetam-dir ~/EdgeTAM [--port 5799] [--device cuda]
@@ -44,6 +44,43 @@ import numpy as np
 
 DEFAULT_PORT = 5799
 MAX_DATAGRAM = 65507
+
+
+# --------------------------------------------------------------------------- masks
+def mask_box(mask: np.ndarray, keep_frac: float = 0.2) -> Optional[list]:
+    """Bounding box (x1, y1, x2, y2) of a mask, ignoring stray fragments.
+
+    EdgeTAM's mask sometimes carries a few pixels far from the object (seen in the
+    follow simulation on a nearby person and at the image edge). The plain bounding box
+    then stretches across the frame and the grounded position jumps by metres. Kept: the
+    largest connected component, plus any component of at least `keep_frac` of its area
+    that lies within one object-size of it, so a body split by an occluder stays whole.
+    Without OpenCV the plain bounding box is returned.
+    """
+    ys, xs = np.nonzero(mask)
+    if not len(xs):
+        return None
+    plain = [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)]
+    try:
+        import cv2
+    except ImportError:
+        return plain
+    n, _, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    if n <= 2:
+        return plain
+    comps = stats[1:]
+    big = comps[int(np.argmax(comps[:, cv2.CC_STAT_AREA]))]
+    bx, by, bw, bh = (int(v) for v in big[:4])
+    reach = max(bw, bh)
+    x1, y1, x2, y2 = bx, by, bx + bw, by + bh
+    for c in comps:
+        cx, cy, cw, ch, area = (int(v) for v in c[:5])
+        if area < keep_frac * big[cv2.CC_STAT_AREA]:
+            continue
+        if cx > bx + bw + reach or cx + cw < bx - reach or cy > by + bh + reach or cy + ch < by - reach:
+            continue
+        x1, y1, x2, y2 = min(x1, cx), min(y1, cy), max(x2, cx + cw), max(y2, cy + ch)
+    return [float(x1), float(y1), float(x2), float(y2)]
 
 
 # --------------------------------------------------------------------------- frames
@@ -155,12 +192,7 @@ class EdgeTamBackend:
         od = self.state["output_dict"]
         cur = od["cond_frame_outputs"].get(idx) or od["non_cond_frame_outputs"].get(idx)
         logit = float(cur["object_score_logits"].float().reshape(-1)[0]) if cur is not None else -1.0
-        m = (out[0, 0] > 0).cpu().numpy()
-        ys, xs = np.nonzero(m)
-        if len(xs):
-            box = [float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1)]
-        else:
-            box = None
+        box = mask_box((out[0, 0] > 0).cpu().numpy())
         score = 1.0 / (1.0 + float(np.exp(-logit)))
         return box, score, box is None or logit <= 0.0
 

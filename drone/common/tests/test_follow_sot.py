@@ -201,3 +201,16 @@ def test_source_uses_detector_until_locked_then_the_sidecar(server):
     assert not src.active and src.fallbacks == 1
     ex.stop()
     assert client.sock.fileno() == -1       # closed with the executor
+
+
+def test_mask_box_drops_stray_fragments_but_keeps_an_occluded_body():
+    pytest.importorskip("cv2")
+    from follow_sot_server import mask_box
+    m = np.zeros((480, 640), bool)
+    m[130:240, 305:334] = True                  # the person
+    assert mask_box(m) == [305.0, 130.0, 334.0, 240.0]
+    m[150:153, 560:567] = True                  # a few stray pixels on someone else
+    assert mask_box(m) == [305.0, 130.0, 334.0, 240.0]
+    m[180:195, 305:334] = False                 # an occluder splits the body in two
+    assert mask_box(m) == [305.0, 130.0, 334.0, 240.0]
+    assert mask_box(np.zeros((4, 4), bool)) is None
