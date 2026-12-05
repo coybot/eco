@@ -1,0 +1,23 @@
+[Unit]
+Description=Coybot VIO sidecar (cuVSLAM stereo-inertial on the D435i -> drone-api over localhost UDP)
+# Template: NOT installed by install.sh. See VIO_SIDECAR.md. __INSTALL_DIR__,
+# __USER__ and __VIO_VENV__ are substituted by hand (or sed) when installing.
+After=drone-api.service
+Wants=drone-api.service
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__INSTALL_DIR__
+# Reads config.yaml's vio: section (udp_port, sidecar: camera serial, IMU noise).
+ExecStart=__VIO_VENV__/bin/python __INSTALL_DIR__/vio_cuvslam.py --config __INSTALL_DIR__/config.yaml
+# The D435i drops off USB now and then: come back, and the tracker restarts in a
+# new world. The daemon's bridge sees a stall, then a reset, and the EKF takes it.
+Restart=always
+RestartSec=2
+Environment=PYTHONUNBUFFERED=1
+# Ahead of the daemon for CPU: a late frame is a stale pose.
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target
