@@ -97,7 +97,7 @@ def train(flights, seed, epochs, K=64, B=256, lr=5e-4, sn=2.0, gamma=50.0, ridge
             loss.backward()
             opt.step()
             spectral_clip_(phi, sn)
-            tot += float(loss)
+            tot += float(loss.detach())
         hist.append(tot / len(data))
         if ep % 100 == 0 or ep == epochs - 1:
             print("seed %d epoch %4d loss %.4f" % (seed, ep, hist[-1]), flush=True)

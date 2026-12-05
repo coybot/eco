@@ -48,7 +48,7 @@ def main(argv=None):
     for p in a.data:
         z = np.load(p)
         n = a.max_steps or len(z["X"])
-        seqs.append((os.path.basename(p), (z["X"][:n], z["Y"][:n], z["dt"][:n])))
+        seqs.append((os.path.basename(os.path.dirname(os.path.abspath(p))) or p, (z["X"][:n], z["Y"][:n], z["dt"][:n])))
     worst, rows = 0.0, []
     for name, (X, Y, dt) in seqs:
         for cfg in default_cfgs():
