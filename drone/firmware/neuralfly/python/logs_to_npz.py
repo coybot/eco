@@ -53,7 +53,14 @@ def main(argv=None):
         out = os.path.join(r, "nfly.npz")
         if os.path.exists(out):
             continue
-        d = extract(find_bin(r))
+        try:
+            d = extract(find_bin(r))
+        except (OSError, IndexError, ValueError) as e:
+            print("%s: skipped (%r)" % (r, e))
+            continue
+        if len(d["X"]) == 0:
+            print("%s: no NFI/NFO data" % r)
+            continue
         meta = {}
         rj = os.path.join(r, "result.json")
         if os.path.exists(rj):

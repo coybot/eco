@@ -1,0 +1,59 @@
+# Neural-Fly wind adaptation for ArduCopter 4.7.1. Run from drone/firmware/neuralfly.
+#   just venv && just test && just build-ardupilot
+#   just collect && just train && just export && just build-ardupilot && just tune && just eval && just report
+# SITL runs on this machine (macOS or Linux). Override the ArduPilot tree with NFLY_AP_DIR.
+
+set shell := ["bash", "-cu"]
+
+py := ".venv/bin/python"
+ap_dir := env_var_or_default("NFLY_AP_DIR", justfile_directory() / "../../../../eco-edge-wind-ardupilot")
+sitl_bin := ap_dir / "build/sitl/bin/arducopter"
+cargo_env := "PATH=\"$(dirname \"$(rustup which cargo --toolchain stable)\"):$PATH\""
+
+# Python venv (numpy, torch CPU, pymavlink, pytest)
+venv:
+    test -x {{py}} || uv venv -q .venv --python 3.12
+    uv pip install -q --python {{py}} numpy torch pymavlink pytest
+
+# cargo test, the Rust-vs-Python parity check and the Python unit tests
+test:
+    cd rust && {{cargo_env}} cargo test -q
+    cd rust && {{cargo_env}} cargo build -q --release
+    {{py}} python/parity.py
+    {{py}} -m pytest -q ../../common/tests/test_neuralfly_ref.py
+
+# Parity on recorded flights (needs runs/*/nfly.npz)
+parity *args:
+    cd rust && {{cargo_env}} cargo build -q --release
+    {{py}} python/parity.py --json runs/parity.json runs/eval/*_nf/nfly.npz {{args}}
+
+# Clone/patch/build ArduPilot 4.7.1 with the Rust library: sitl | CubeOrange | all
+build-ardupilot target="sitl":
+    NFLY_AP_DIR={{ap_dir}} scripts/build_ardupilot.sh {{target}}
+
+# Training flights (NFLY_ENABLE 2, log only), then extract NFI/NFO to npz
+collect:
+    {{py}} python/campaign.py collect --binary {{sitl_bin}} --ap-dir {{ap_dir}}
+    {{py}} python/logs_to_npz.py runs/train/*/
+
+# DAIML basis -> data/basis/basis.npz
+train *args:
+    {{py}} python/train_daiml.py {{args}}
+
+# basis.npz -> rust/src/weights.rs, then the golden fixture from a recorded flight
+export:
+    {{py}} python/export_weights.py --npz data/basis/basis.npz
+    {{py}} python/make_golden.py --data runs/train/w08_3/nfly.npz --start 500 --n 400
+    cd rust && {{cargo_env}} cargo test -q
+
+# q grid on a training wind (6 m/s, random path) for NF and NF-Constant
+tune:
+    {{py}} python/campaign.py tune --binary {{sitl_bin}} --ap-dir {{ap_dir}}
+
+# Pass-bar matrix: 0/4/8/12 m/s + turbulence, 3 seeds, stock / NF / NF-Constant
+eval *args:
+    {{py}} python/campaign.py eval --binary {{sitl_bin}} --ap-dir {{ap_dir}} {{args}}
+    {{py}} python/logs_to_npz.py runs/eval/*_nf/ runs/eval/*_nfconst/
+
+report:
+    {{py}} python/campaign.py report

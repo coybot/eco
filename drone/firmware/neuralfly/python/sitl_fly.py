@@ -57,12 +57,14 @@ class Fig8(object):
 class RandomWaypoints(object):
     """Minimum-jerk segments between random points (horizontal box +-span, vertical +-z_span)."""
 
-    def __init__(self, center, rng, duration, span=15.0, z_span=3.0, seg=(4.0, 8.0)):
+    def __init__(self, center, rng, duration, span=15.0, z_span=3.0, seg=(4.0, 8.0), v_avg=3.0):
         self.c = np.asarray(center, float)
         t, pts, ts = 0.0, [np.zeros(3)], [0.0]
         while t < duration + 10:
-            t += rng.uniform(*seg)
-            pts.append(np.array([rng.uniform(-span, span), rng.uniform(-span, span), rng.uniform(-z_span, z_span)]))
+            p = np.array([rng.uniform(-span, span), rng.uniform(-span, span), rng.uniform(-z_span, z_span)])
+            # at most v_avg on average along a segment (peak 1.875 v_avg for minimum jerk)
+            t += max(rng.uniform(*seg), np.linalg.norm(p - pts[-1]) / v_avg)
+            pts.append(p)
             ts.append(t)
         self.pts, self.ts = pts, ts
 
