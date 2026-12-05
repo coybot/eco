@@ -244,6 +244,7 @@ class CuvslamVio:
                                              enable_landmarks_export=False)
         if warm_up:
             cuvslam.warm_up_gpu()
+        self._cfg, self._level_window_s = cfg, level_window_s
         self.tracker = cuvslam.Tracker(self._build_rig(rig), cfg)
         self.R_left_imu = np.asarray(rig.T_left_imu, float)[:3, :3]
         self.leveller = Leveller(level_window_s)
@@ -300,6 +301,22 @@ class CuvslamVio:
         imu.frequency = float(rig.imu_rate_hz)
         r.imus = [imu]
         return r
+
+    def restart(self):
+        """Drop the tracker and start a new one: a new world, levelled again
+        (still IMU, else cuVSLAM's gravity once its IMU has initialised). The
+        first pose after it is flagged RESET with reset_counter + 1. Call from
+        the thread that calls track(). vio_handover asks for this (control
+        datagram VIO_CMD_RESTART) once the camera has climbed clear of the
+        ground: a track started near the ground stays mis-scaled."""
+        self.tracker = self.cuvslam.Tracker(self._build_rig(self.rig), self._cfg)
+        self.leveller = Leveller(self._level_window_s)
+        self.R_L_w = self.p0_w = self.levelled_by = None
+        self._was_lost = False
+        self._last_good = None
+        self._prev_p.clear()
+        self._pending_reset = True
+        self.stats['restarts'] += 1
 
     # -- input ---------------------------------------------------------------
     def add_imu(self, s: ImuSample) -> bool:
@@ -474,6 +491,44 @@ class UdpPoseSender:
 # =============================================================================
 
 Item = Union[ImuSample, StereoFrame]
+
+
+class ControlListener:
+    """Receives the daemon's control datagrams (vio_bridge VIO_CTL_FORMAT) on
+    127.0.0.1:port. pending() returns the commands that arrived since the last
+    call; the tracking loop acts on them between frames."""
+
+    def __init__(self, port: int):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(('127.0.0.1', int(port)))
+        self.sock.setblocking(False)
+        self.port = self.sock.getsockname()[1]
+
+    def pending(self) -> List[tuple]:
+        out = []
+        while True:
+            try:
+                data = self.sock.recv(64)
+            except (BlockingIOError, InterruptedError):
+                return out
+            except OSError:
+                return out
+            try:
+                out.append(vb.decode_vio_control(data))
+            except ValueError as e:
+                _log(f"control: dropped {e}")
+
+    def close(self):
+        self.sock.close()
+
+
+def apply_control(vio: 'CuvslamVio', control: Optional[ControlListener]):
+    if control is None:
+        return
+    for cmd, rid in control.pending():
+        if cmd == vb.VIO_CMD_RESTART:
+            vio.restart()
+            _log(f"tracker restarted (request {rid}); levelling again")
 
 
 class ImuCombiner:
@@ -746,7 +801,8 @@ class EurocSource:
 # =============================================================================
 
 def run(source, vio: CuvslamVio, sender: UdpPoseSender, stop: threading.Event,
-        status_every_s: float = 10.0, on_pose=None) -> collections.Counter:
+        status_every_s: float = 10.0, on_pose=None,
+        control: Optional[ControlListener] = None) -> collections.Counter:
     last_status = time.monotonic()
     last_why = None
     ms = []
@@ -754,6 +810,7 @@ def run(source, vio: CuvslamVio, sender: UdpPoseSender, stop: threading.Event,
         if isinstance(it, ImuSample):
             vio.add_imu(it)
             continue
+        apply_control(vio, control)
         p = vio.track(it)
         sender.send(p)
         if on_pose is not None:
@@ -790,6 +847,8 @@ def main(argv=None):
     ap.add_argument('--max-seconds', type=float)
     ap.add_argument('--as-fast', action='store_true', help="EuRoC: do not pace on the wall clock")
     ap.add_argument('--port', type=int, help="UDP port on 127.0.0.1 (default: vio.udp_port or 14660)")
+    ap.add_argument('--control-port', type=int,
+                    help="control datagrams in (default: vio.handover.control_port or port + 1; 0 = none)")
     ap.add_argument('--serial', help="D435i serial (default: vio.sidecar.camera_serial)")
     ap.add_argument('--stereo-only', action='store_true', help="no IMU in the tracker (not for flight)")
     ap.add_argument('--sync-sba', action='store_true', help="bundle adjustment on the tracking thread")
@@ -817,15 +876,22 @@ def main(argv=None):
     _log(f"cuVSLAM {vio.cuvslam.get_version()[0]}, {'stereo-inertial' if vio.inertial else 'stereo'}, "
          f"{'async' if async_sba else 'sync'} SBA -> UDP 127.0.0.1:{port}")
     sender = UdpPoseSender(port)
+    cport = a.control_port if a.control_port is not None else int(
+        (cfg.get('handover') or {}).get('control_port', port + 1))
+    control = ControlListener(cport) if cport else None
+    if control is not None:
+        _log(f"control datagrams on 127.0.0.1:{control.port}")
     stop = threading.Event()
     import signal
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     try:
-        stats = run(src, vio, sender, stop)
+        stats = run(src, vio, sender, stop, control=control)
     except KeyboardInterrupt:
         stats = vio.stats
     finally:
         src.close()
+        if control is not None:
+            control.close()
     _log(f"done: {dict(stats)}")
     return 0
 

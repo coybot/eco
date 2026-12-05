@@ -432,6 +432,7 @@ class VioBridge:
         self._reason = 'no odometry yet'
         self._ever_sent = False
         self._link_mavlink1_warned = False
+        self._anchor = None                            # (yaw_rad, R, offset) or None
         self.stats = {'received': 0, 'sent': 0, 'dropped_out_of_order': 0, 'dropped_invalid': 0,
                       'dropped_unhealthy': 0, 'resets': 0, 'send_errors': 0, 'health_changes': 0}
         self._send_times = []
@@ -478,6 +479,50 @@ class VioBridge:
         """The next sample goes out as a reset (e.g. the SLAM map relocalised)."""
         with self._lock:
             self._pending_reset = True
+
+    # -- anchor: the odometry's world mapped onto the EKF's -------------------
+    def set_anchor(self, yaw_rad: float, offset_ned: Sequence[float]):
+        """From now on send  p' = Rz(yaw) p + offset  and  R_nb' = Rz(yaw) R_nb.
+
+        vio_handover sets this, while the EKF navigates on another source,
+        so the odometry's world agrees with the EKF's own position and heading
+        at the moment of the switch: with yaw source ExternalNav the EKF would
+        otherwise snap to the odometry's heading (the MAVLink VISO backend
+        aligns position, never yaw). The next sample goes out as a reset.
+        Never change the anchor while the EKF uses this odometry."""
+        c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+        r = ((c, -s, 0.0), (s, c, 0.0), (0.0, 0.0, 1.0))
+        with self._lock:
+            self._anchor = (float(yaw_rad), r, tuple(float(v) for v in offset_ned))
+            self._pending_reset = True
+
+    def clear_anchor(self):
+        with self._lock:
+            self._anchor = None
+            self._pending_reset = True
+
+    @property
+    def anchor(self) -> Optional[Tuple[float, Vec3]]:
+        """(yaw_rad, offset_ned) or None."""
+        a = self._anchor
+        return None if a is None else (a[0], a[2])
+
+    def latest_raw(self) -> Optional[_Converted]:
+        """The newest accepted sample in NED/FRD, BEFORE the anchor."""
+        with self._lock:
+            return self._latest
+
+    def _anchored(self, s: _Converted) -> _Converted:
+        a = self._anchor
+        if a is None:
+            return s
+        _, r, off = a
+        p = mat_vec(r, s.pos)
+        r_nb = mat_mul(r, s.r_nb)
+        cov = None if s.pose_cov is None else _rotate_cov6(s.pose_cov, r, r)
+        return _Converted(t=s.t, pos=(p[0] + off[0], p[1] + off[1], p[2] + off[2]), r_nb=r_nb,
+                          q=matrix_to_quat(r_nb), vel=s.vel, rates=s.rates, pose_cov=cov,
+                          twist_cov=s.twist_cov, quality=s.quality, arrived=s.arrived)
 
     def _convert(self, s: OdomSample, now: float) -> _Converted:
         vals = list(s.position) + list(s.orientation)
@@ -540,7 +585,7 @@ class VioBridge:
                 'reset_counter': self._reset_counter,
                 'last_sample_age_s': None if latest is None else round(now - latest.t, 3),
                 'last_quality': None if latest is None else latest.quality,
-                'last_position_ned': None if latest is None else latest.pos,
+                'last_position_ned': None if latest is None else self._anchored(latest).pos,
                 'message': self.message,
                 'rate_hz_target': self.rate_hz,
                 'stats': dict(self.stats),
@@ -587,7 +632,7 @@ class VioBridge:
                     self._pending_reset = False
                     self.stats['resets'] += 1
                 self._last_sent_t = latest.t
-                send = (latest, self._reset_counter)
+                send = (self._anchored(latest), self._reset_counter)
         if changed:
             self._health_changed()
         if send is None:
@@ -1029,6 +1074,50 @@ VIO_UDP_DEFAULT_PORT = 14660
 
 VIO_UDP_SIZE = struct.calcsize(VIO_UDP_FORMAT)
 
+# The other direction, daemon -> sidecar, one tiny datagram to its control port
+# (127.0.0.1, default VIO_UDP_DEFAULT_PORT + 1):
+#   magic       4s   b'CVIC'
+#   version     u8   1
+#   command     u8   VIO_CMD_* below
+#   spare       u16
+#   request_id  u32  echoed nowhere; the sidecar logs it
+# VIO_CMD_RESTART: drop the tracker and start a new one (new world, levelled
+# again); the first pose after it carries VIO_FLAG_RESET and a new
+# reset_count. vio_handover sends it when the camera climbs clear of the
+# ground, because a track started too near the ground stays mis-scaled
+# (results/vio_cuvslam/RESULTS.md).
+VIO_CTL_MAGIC = b'CVIC'
+VIO_CTL_VERSION = 1
+VIO_CTL_FORMAT = '<4sBBHI'
+VIO_CTL_SIZE = struct.calcsize(VIO_CTL_FORMAT)
+VIO_CMD_RESTART = 1
+
+
+def encode_vio_control(command: int, request_id: int = 0) -> bytes:
+    return struct.pack(VIO_CTL_FORMAT, VIO_CTL_MAGIC, VIO_CTL_VERSION, int(command), 0,
+                       int(request_id) & 0xFFFFFFFF)
+
+
+def decode_vio_control(data: bytes) -> Tuple[int, int]:
+    """(command, request_id). Raises ValueError on anything else."""
+    if len(data) != VIO_CTL_SIZE:
+        raise ValueError(f"control datagram is {len(data)} bytes, expected {VIO_CTL_SIZE}")
+    magic, version, command, _, rid = struct.unpack(VIO_CTL_FORMAT, data)
+    if magic != VIO_CTL_MAGIC or version != VIO_CTL_VERSION:
+        raise ValueError(f"bad control datagram {magic!r} v{version}")
+    if command != VIO_CMD_RESTART:
+        raise ValueError(f"unknown control command {command}")
+    return command, rid
+
+
+def send_vio_control(command: int, port: int, request_id: int = 0, host: str = '127.0.0.1'):
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.sendto(encode_vio_control(command, request_id), (host, int(port)))
+    finally:
+        s.close()
+
 
 @dataclass
 class VioDatagram:
@@ -1157,6 +1246,7 @@ class UdpOdometrySource:
         d = self.last
         return {'port': self.port, 'stats': dict(self.stats),
                 'tracker_lost': None if d is None else d.lost,
+                'sidecar_reset_counter': None if d is None else d.reset_counter,
                 'track_ms': None if d is None or not math.isfinite(d.track_ms) else round(d.track_ms, 2),
                 'latency_ms': None if d is None else round((d.t_sent - d.t_valid) * 1e3, 1)}
 
@@ -1192,9 +1282,10 @@ class UdpOdometrySource:
 class VioRuntime:
     """A running bridge plus its source, built by start_from_config()."""
 
-    def __init__(self, bridge: VioBridge, source):
+    def __init__(self, bridge: VioBridge, source, handover=None):
         self.bridge = bridge
         self.source = source
+        self.handover = handover
 
     def health(self) -> dict:
         h = self.bridge.health()
@@ -1206,10 +1297,14 @@ class VioRuntime:
             out['trackMs'] = src.get('track_ms')
             out['latencyMs'] = src.get('latency_ms')
             out['trackerLost'] = src.get('tracker_lost')
+        if self.handover is not None:
+            out['handover'] = self.handover.health()
         return out
 
     def stop(self):
-        for o in (self.source, self.bridge):
+        for o in (self.handover, self.source, self.bridge):
+            if o is None:
+                continue
             try:
                 o.stop()
             except Exception as e:
@@ -1217,7 +1312,7 @@ class VioRuntime:
 
 
 def start_from_config(cfg: Optional[dict], sender: Optional[Callable] = None,
-                      log: Callable[[str], None] = _log) -> Optional[VioRuntime]:
+                      log: Callable[[str], None] = _log, handover_fc=None) -> Optional[VioRuntime]:
     """Build and start the bridge described by config.yaml's `vio:` section.
 
     Returns None when the section is missing or enabled is false (the
@@ -1243,6 +1338,18 @@ def start_from_config(cfg: Optional[dict], sender: Optional[Callable] = None,
     unknown = set(wd) - allowed
     if unknown:
         raise ValueError(f"vio.watchdog: unknown keys {sorted(unknown)}; allowed {sorted(allowed)}")
+    hcfg = cfg.get('handover') or {}
+    hc = None
+    if hcfg.get('enabled', False):
+        try:
+            import vio_handover
+        except ImportError:
+            from . import vio_handover
+        if source_kind != 'udp':
+            raise ValueError("vio.handover needs vio.source udp (it restarts the sidecar's tracker)")
+        if cfg.get('fallback_source_set'):
+            raise ValueError("vio.handover switches source sets itself: leave vio.fallback_source_set unset")
+        hc = vio_handover.HandoverConfig.from_dict(hcfg)
     bridge = VioBridge(convention, rate_hz=float(cfg.get('rate_hz', 30.0)),
                        message=cfg.get('message', 'odometry'), sender=sender,
                        fallback_source_set=cfg.get('fallback_source_set'), log=log, **wd)
@@ -1253,6 +1360,15 @@ def start_from_config(cfg: Optional[dict], sender: Optional[Callable] = None,
         topic = cfg.get('ros2_topic', '/visual_slam/tracking/odometry')
         source = Ros2OdometrySource(bridge, topic)
         where = f"ROS 2 {topic}"
+    handover = None
+    if hc is not None:
+        handover = vio_handover.VioHandover(
+            bridge, hc, fc=handover_fc,
+            sidecar_epoch=lambda: None if source.last is None else source.last.reset_counter, log=log)
     bridge.start()
     log(f"bridge started: {where}, {convention}, {bridge.message} at {bridge.rate_hz:g} Hz")
-    return VioRuntime(bridge, source)
+    if handover is not None:
+        handover.start()
+        log(f"handover started: VIO (set {hc.vio_set}) above {hc.up_m:g} m camera height, "
+            f"set {hc.fallback_set} below {hc.down_m:g} m or when unhealthy")
+    return VioRuntime(bridge, source, handover)
