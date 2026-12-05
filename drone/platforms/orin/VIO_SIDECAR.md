@@ -80,7 +80,8 @@ The VIO is not usable when the camera is near the ground. A track that starts
 with the camera below about 0.6 m stays mis-scaled after the climb. The D435i
 on the quadcopter is about 0.25 m above the ground when landed. So the
 aircraft takes off and lands on another source and uses the VIO only higher up.
-See `drone/sim/results/vio_cuvslam/RESULTS.md`, bar (c).
+See `drone/sim/results/vio_cuvslam/RESULTS.md`, bars (c) and (c2). In SITL
+(c2) passed 4 of 4 runs with the camera 0.25 m above the ground at rest.
 
 How it works (`drone/common/vio_handover.py`):
 
