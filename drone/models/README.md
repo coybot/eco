@@ -61,3 +61,17 @@ python setup_models.py --nav-policies quadcopter rover       # a subset
 
 To train your own instead of using these, see `drone/training/justfile`
 (`train` / `train-ma` / `train-fw`, then `pull` / `pull-ma` / `pull-fw`).
+
+## depthnav avoidance policy (optional, not published)
+
+`depthnav_small_yaw.onnx` backs the selectable, non-default depth-image avoidance
+controller (`drone/common/depthnav_policy.py`, config `autonomy_fallback.controller:
+{type: depthnav}`). It is a rislab/depthnav `small_yaw` policy we trained ourselves and
+exported with `drone/training/depthnav_export.py`. The weights are not hosted anywhere;
+place a copy you were given:
+
+```bash
+python setup_models.py --depthnav-onnx /path/to/depthnav_small_yaw.onnx
+```
+
+It needs a forward-facing depth camera. Results: `drone/sim/results/depthnav/RESULTS.md`.

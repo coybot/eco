@@ -9,6 +9,7 @@ Usage:
   python setup_models.py --qwen3-vl-8b       # Qwen3-VL 8B for NX / AGX 32GB
   python setup_models.py --qwen3-vl-32b      # Qwen3-VL 30B for AGX 64GB
   python setup_models.py --setup-device --variant <nano|nx|agx32|agx64>
+  python setup_models.py --depthnav-onnx PATH # place a local depthnav avoidance policy ONNX
 
 All VLM outputs are written as vlm.gguf and vlm_mmproj.gguf in the current directory.
 """
@@ -268,6 +269,33 @@ def nav_policies(models_dir: Path, vehicles: list[str] | None = None) -> None:
     print("Nav policies ready.")
 
 
+DEPTHNAV_ONNX = "depthnav_small_yaw.onnx"
+
+
+def depthnav_onnx(models_dir: Path, src: str) -> None:
+    """Copy a depthnav policy export (drone/training/depthnav_export.py) into place as
+    depthnav_small_yaw.onnx, the name depthnav_policy.py looks for. The weights are
+    not published; this copies from a local path you were given. Checks the file is a
+    depthnav export (inputs depth/state/target/h_in) when onnxruntime is installed."""
+    src_p = Path(src).expanduser().resolve()
+    if not src_p.is_file():
+        print(f"--depthnav-onnx: {src_p} is not a file")
+        sys.exit(1)
+    try:
+        import onnxruntime as ort
+        names = [i.name for i in ort.InferenceSession(
+            str(src_p), providers=["CPUExecutionProvider"]).get_inputs()]
+        if names != ["depth", "state", "target", "h_in"]:
+            print(f"--depthnav-onnx: {src_p} is not a depthnav export (inputs {names})")
+            sys.exit(1)
+    except ImportError:
+        print("onnxruntime not installed: copying without checking the graph")
+    dest = models_dir / DEPTHNAV_ONNX
+    if dest.resolve() != src_p:
+        shutil.copy2(src_p, dest)
+    print(f"Saved {dest}")
+
+
 def depth_model(models_dir: Path) -> None:
     """Depth Anything V2 Small fine-tuned on aerial domain (~1.6 MB ONNX).
 
@@ -359,6 +387,9 @@ def main() -> None:
                         help="Download L5 learned-planner ONNX policies from Hugging Face "
                              "(astralhf/eco-drone-policies). No args = all vehicles, or "
                              "specify: quadcopter rover fixedwing")
+    parser.add_argument("--depthnav-onnx", type=str, metavar="PATH",
+                        help="Copy a depthnav policy ONNX (from drone/training/depthnav_export.py) "
+                             "into place as depthnav_small_yaw.onnx (not published; local file)")
     parser.add_argument("--depth-model", action="store_true", help="Download depth model v1 (Depth Anything V2 Small, aerial fine-tuned ONNX)")
     parser.add_argument("--qwen3-vl-2b", action="store_true", help="Small VLM for Nano (7B Q4_K_M)")
     parser.add_argument("--qwen3-vl-8b", action="store_true", help="7B VLM for NX / AGX 32GB")
@@ -382,6 +413,8 @@ def main() -> None:
         reactive_policy(models_dir)
     if args.nav_policies is not None:
         nav_policies(models_dir, args.nav_policies or None)
+    if args.depthnav_onnx:
+        depthnav_onnx(models_dir, args.depthnav_onnx)
     if args.depth_model:
         depth_model(models_dir)
     if args.qwen3_vl_2b:
@@ -403,6 +436,7 @@ def main() -> None:
             args.reactive_policy,
             args.nav_policies is not None,
             args.depth_model,
+            args.depthnav_onnx,
             args.qwen3_vl_2b,
             args.qwen3_vl_8b,
             args.qwen3_vl_32b,

@@ -263,7 +263,8 @@ class OnboardL5Runtime:
                  use_smart: bool = True,
                  allocator: Optional[TeamAllocator] = None,
                  team_link=None,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 controller: Optional[Callable] = None):
         self.agent = Agent(id=agent_id, vclass=get_class(vclass_name),
                            pos=np.zeros(3, dtype=np.float32),
                            goal=None if goal_enu is None
@@ -272,7 +273,10 @@ class OnboardL5Runtime:
         self.sensor = sensor
         self.peers = peers
         self.actuator = actuator
-        self.controller = reactive_goto_controller()
+        # The L5-validated potential field unless told otherwise (e.g. the selectable,
+        # non-default depthnav policy, depthnav_policy.DepthnavController). Any callable
+        # (agent, obs) -> action of the class's shape will do.
+        self.controller = controller if controller is not None else reactive_goto_controller()
         self.smart = RuleBasedSmart() if use_smart else None
         # Optional: the goal comes from the allocator each tick, and its messages go out
         # over team_link (a team_link.TeamLink, or anything with its public API). With
