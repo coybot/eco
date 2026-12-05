@@ -112,8 +112,19 @@ def evaluate(c):
                 fly(c, out, extra)
 
 
+def stockcheck(c):
+    """Stock arm conditions flown with a binary built WITHOUT the Neural-Fly library
+    (--binary pointing at it): checks that NFLY_ENABLE 0 flies like unpatched ArduPilot."""
+    for seed in EVAL_SEEDS:
+        wdir, heading = eval_seed_conditions(seed)
+        for w in c.winds:
+            out = os.path.join(c.runs, "stockcheck", "w%02d_s%d_stockbin" % (w, seed))
+            fly(c, out, ["--traj", "fig8", "--wind", str(w), "--wind-dir", "%.1f" % wdir, "--turb", str(EVAL_TURB),
+                         "--path-heading", "%.0f" % heading, "--seed", str(seed), "--stock-binary"])
+
+
 def report(c):
-    rows = {}
+    rows, pred = {}, {}
     base = os.path.join(c.runs, "eval")
     for d in sorted(os.listdir(base)):
         rj = os.path.join(base, d, "result.json")
@@ -122,6 +133,13 @@ def report(c):
         w, s, arm = d.split("_", 2)
         m = json.load(open(rj))["metrics"]
         rows.setdefault(int(w[1:]), {}).setdefault(arm, []).append((int(s[1:]), m["mean_h_m"], m["mean_3d_m"]))
+        npz = os.path.join(base, d, "nfly.npz")
+        if os.path.exists(npz):  # on-board prediction quality: prediction after step t vs residual at t+1
+            z = np.load(npz)
+            P, Y = z["P"], z["Y"]
+            pred.setdefault(int(w[1:]), {}).setdefault(arm, []).append(
+                (float(((P[:-1] - Y[1:]) ** 2).sum(1).mean()), float((Y ** 2).sum(1).mean()),
+                 float(np.linalg.norm(z["F"][:, :2], axis=1).mean())))
     summary = {}
     print("%-6s %-9s %-26s %-26s %s" % ("wind", "arm", "mean horiz err (m)", "mean 3D err (m)", "ratio h / 3D vs stock"))
     for w in sorted(rows):
@@ -139,12 +157,18 @@ def report(c):
                 d3_mean=float(d3.mean()), d3_std=float(d3.std()), ratio_h=float(h.mean() / st_h), ratio_3d=float(d3.mean() / st_3))
             print("%-6d %-9s %.3f +- %.3f (n=%d)        %.3f +- %.3f              %.2f / %.2f" % (
                 w, arm, h.mean(), h.std(), len(h), d3.mean(), d3.std(), h.mean() / st_h, d3.mean() / st_3))
+    print("\non-board one-step prediction MSE (m/s^2)^2 [no-learning MSE], mean |horizontal feedforward| m/s^2")
+    for w in sorted(pred):
+        for arm, v in sorted(pred[w].items()):
+            v = np.array(v)
+            summary[str(w)][arm].update(pred_mse=float(v[:, 0].mean()), zero_mse=float(v[:, 1].mean()), ff_h_mean=float(v[:, 2].mean()))
+            print("%-6d %-12s %.3f [%.2f]  |F_h| %.2f" % (w, arm, v[:, 0].mean(), v[:, 1].mean(), v[:, 2].mean()))
     json.dump(summary, open(os.path.join(base, "summary.json"), "w"), indent=1)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["collect", "tune", "eval", "report"])
+    ap.add_argument("cmd", choices=["collect", "tune", "eval", "stockcheck", "report"])
     ap.add_argument("--binary", default=os.environ.get("NFLY_SITL_BIN", ""))
     ap.add_argument("--ap-dir", default=os.environ.get("NFLY_AP_DIR", ""))
     ap.add_argument("--runs", default=os.path.join(HERE, "..", "runs"))
@@ -153,10 +177,11 @@ def main():
     ap.add_argument("--per-wind", type=int, default=4)
     ap.add_argument("--q-grid", type=float, nargs="+", default=[0.01, 0.05, 0.2, 1.0])
     ap.add_argument("--arms", nargs="*", default=[])
+    ap.add_argument("--winds", type=float, nargs="+", default=[0.0, 8.0])
     c = ap.parse_args()
     if c.cmd != "report" and not (c.binary and c.ap_dir):
         ap.error("--binary/--ap-dir (or NFLY_SITL_BIN/NFLY_AP_DIR) are required")
-    {"collect": collect, "tune": tune, "eval": evaluate, "report": report}[c.cmd](c)
+    {"collect": collect, "tune": tune, "eval": evaluate, "stockcheck": stockcheck, "report": report}[c.cmd](c)
 
 
 if __name__ == "__main__":

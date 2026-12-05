@@ -86,8 +86,9 @@ def write_parm(path, a):
     p = {
         "SIM_WIND_SPD": a.wind, "SIM_WIND_DIR": a.wind_dir, "SIM_WIND_TURB": a.turb,
         "SIM_WIND_T": 1,  # constant with altitude
-        "NFLY_ENABLE": a.nfly_enable, "NFLY_MODE": a.nfly_mode,
     }
+    if not a.stock_binary:
+        p.update(NFLY_ENABLE=a.nfly_enable, NFLY_MODE=a.nfly_mode)
     for kv in a.param:
         k, v = kv.split("=")
         p[k] = float(v)
@@ -272,6 +273,7 @@ def main(argv=None):
     ap.add_argument("--nfly-enable", type=int, default=0)
     ap.add_argument("--nfly-mode", type=int, default=0)
     ap.add_argument("--param", action="append", default=[], help="extra NAME=VALUE")
+    ap.add_argument("--stock-binary", action="store_true", help="binary built without the Neural-Fly library: no NFLY_ params")
     a = ap.parse_args(argv)
     a.out = os.path.abspath(a.out)
     if os.path.exists(os.path.join(a.out, "result.json")):

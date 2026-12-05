@@ -57,3 +57,9 @@ eval *args:
 
 report:
     {{py}} python/campaign.py report
+
+# Unpatched-behaviour check: build SITL WITHOUT the Rust library (AP_NEURALFLY_ENABLED 0) into
+# build-stock/, then fly the eval's stock conditions at 0 and 8 m/s with it
+stockcheck:
+    cd {{ap_dir}} && PATH="$PWD/.venv-build/bin:$PATH" && env -u NFLY_RUST_LIB ./waf configure --board sitl --out build-stock && ./waf copter
+    {{py}} python/campaign.py stockcheck --binary {{ap_dir}}/build-stock/sitl/bin/arducopter --ap-dir {{ap_dir}}
