@@ -1246,6 +1246,49 @@ def set_velocity(vx, vy, vz):
     ))
 
 
+# SET_POSITION_TARGET_LOCAL_NED type_mask: position and acceleration ignored, yaw
+# angle ignored, velocity and yaw RATE used (bit 11, YAW_RATE_IGNORE, cleared).
+# set_velocity's 0b0000111111000111 also sets bit 11, so it can never turn.
+VELOCITY_YAW_RATE_MASK = 0b0000010111000111
+
+
+def _set_velocity_yaw_rate(vx, vy, vz, yaw_rate_dps):
+    """Body-frame velocity plus a yaw rate, in one GUIDED setpoint (internal).
+
+    vx forward, vy right, vz DOWN (m/s, as set_velocity); yaw_rate_dps clockwise
+    seen from above (NED), degrees per second. For continuous controllers such as
+    follow-me (backends.HardwareBackend.drive), which re-send it every tick.
+    Not exposed to mission code: set_velocity()/set_yaw() are the public pair.
+
+    ArduCopter 4.7.1 (GCS_MAVLINK_Copter::handle_message_set_position_target_local_ned):
+    in GUIDED, MAV_FRAME_BODY_NED rotates vx/vy by the current heading, and a cleared
+    YAW_RATE_IGNORE bit makes the yaw rate (rad/s) the yaw target; position and
+    acceleration ignored selects set_vel_accel. Like any GUIDED velocity target, it
+    times out after GUID_TIMEOUT (3 s default) if not re-sent.
+
+    SAFETY: velocities clamped to +/-MAX_VELOCITY, the yaw rate to +/-MAX_YAW_RATE.
+    """
+    if _pilot_refuses("VELOCITY"):
+        return False
+    vx = _clamp(vx, -MAX_VELOCITY, MAX_VELOCITY, "vx")
+    vy = _clamp(vy, -MAX_VELOCITY, MAX_VELOCITY, "vy")
+    vz = _clamp(vz, -MAX_VELOCITY, MAX_VELOCITY, "vz")
+    yaw_rate_dps = _clamp(yaw_rate_dps, -MAX_YAW_RATE, MAX_YAW_RATE, "yaw_rate")
+    _connect_locked()
+    if _is_px4():
+        # Same reason as set_velocity: PX4 needs an Offboard setpoint stream.
+        _log("VELOCITY not supported on PX4 (needs an Offboard setpoint stream): use goto()")
+        return False
+    rate = math.radians(yaw_rate_dps)
+    _mav_send(lambda m: m.mav.set_position_target_local_ned_send(
+        0, 1, 1,
+        mavutil.mavlink.MAV_FRAME_BODY_NED,
+        VELOCITY_YAW_RATE_MASK,
+        0, 0, 0, vx, vy, vz, 0, 0, 0, 0, rate
+    ))
+    return True
+
+
 def set_yaw(angle_deg, relative=False):
     """Set yaw angle in degrees."""
     if _pilot_refuses("YAW"):
