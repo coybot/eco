@@ -291,3 +291,16 @@ def test_sample_without_velocity_goes_as_position_only():
     kinds = [n for n, _ in mav.sent]
     assert kinds == ['vision_position_estimate', 'odometry']
     assert all(math.isfinite(v) for v in odoms(mav)[0][7:10])
+
+
+def test_a_covariance_arducopter_would_sqrt_negative_goes_as_unknown():
+    # 4.7.1 handle_odometry: sqrtf(c0+c6+c11), sqrtf(c15+c18+c20) unchecked unless c0 is NaN;
+    # SITL traps the FE_INVALID and aborts
+    def c6(pos, ang):
+        return [[(pos if i < 3 else ang) if i == j else 0.0 for j in range(6)] for i in range(6)]
+    good = vb.pose_cov_for_fc(c6(1e-4, 1e-5))
+    assert good[0] == 1e-4 and good[15] == 1e-5
+    for bad in (c6(-1e-4, 1e-5), c6(1e-4, -1e-5), c6(float('nan'), 1e-5), c6(1e-4, float('inf'))):
+        out = vb.pose_cov_for_fc(bad)
+        assert math.isnan(out[0]) and len(out) == 21
+    assert math.isnan(vb.pose_cov_for_fc(None)[0])

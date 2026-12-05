@@ -296,6 +296,23 @@ def upper_triangle(c6: Optional[List[List[float]]]) -> List[float]:
     return [c6[i][j] for i in range(6) for j in range(i, 6)]
 
 
+def pose_cov_for_fc(c6: Optional[List[List[float]]]) -> List[float]:
+    """upper_triangle() for a POSE covariance, or "unknown" if ArduPilot would
+    take a square root of a negative number from it. 4.7.1's handle_odometry
+    computes sqrtf(c[0]+c[6]+c[11]) and sqrtf(c[15]+c[18]+c[20]) whenever c[0]
+    is not NaN, unchecked; a covariance that is not positive semi-definite
+    can have a negative diagonal, and in SITL (which traps FE_INVALID) that
+    aborts the autopilot with "Floating point exception"
+    (drone/sim/sitl_odometry_fpe_probe.py)."""
+    ut = upper_triangle(c6)
+    if c6 is None:
+        return ut
+    sums = (ut[0] + ut[6] + ut[11], ut[15] + ut[18] + ut[20])
+    if not all(math.isfinite(v) for v in ut) or min(sums) < 0.0:
+        return [NAN] + [0.0] * 20
+    return ut
+
+
 def position_std_m(c6: Optional[List[List[float]]]) -> Optional[float]:
     """sqrt(trace of the position block): exactly ArduPilot's posErr."""
     if c6 is None:
@@ -700,13 +717,13 @@ class VioBridge:
                 usec, MAV_FRAME_LOCAL_FRD, MAV_FRAME_BODY_FRD,
                 s.pos[0], s.pos[1], s.pos[2], list(s.q),
                 vel[0], vel[1], vel[2], rates[0], rates[1], rates[2],
-                upper_triangle(s.pose_cov), upper_triangle(s.twist_cov),
+                pose_cov_for_fc(s.pose_cov), upper_triangle(s.twist_cov),
                 reset_counter, MAV_ESTIMATOR_TYPE_VIO, quality)
             return
         roll, pitch, yaw = matrix_to_euler(s.r_nb)
         try:
             m.mav.vision_position_estimate_send(usec, s.pos[0], s.pos[1], s.pos[2], roll, pitch, yaw,
-                                                upper_triangle(s.pose_cov), reset_counter)
+                                                pose_cov_for_fc(s.pose_cov), reset_counter)
         except TypeError:   # MAVLink 1 dialect: no covariance / reset_counter extensions
             m.mav.vision_position_estimate_send(usec, s.pos[0], s.pos[1], s.pos[2], roll, pitch, yaw)
         if s.vel is None:

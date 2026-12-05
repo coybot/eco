@@ -193,6 +193,7 @@ class Leveller:
         self.max_gyro_std, self.max_gyro_mean = max_gyro_std, max_gyro_mean   # rad/s (mean allows MEMS bias)
         self.max_accel_dev, self.max_accel_std = max_accel_dev, max_accel_std  # m/s^2
         self.buf = collections.deque()
+        self.stats = None     # (gyro std max, |gyro mean|, | |accel mean| - g |, accel std max) of the last check
 
     def add(self, s: ImuSample):
         self.buf.append((s.t_ns, np.asarray(s.gyro, float), np.asarray(s.accel, float)))
@@ -206,9 +207,10 @@ class Leveller:
         g = np.array([b[1] for b in self.buf])
         a = np.array([b[2] for b in self.buf])
         mean = a.mean(axis=0)
-        if (g.std(axis=0).max() > self.max_gyro_std or np.linalg.norm(g.mean(axis=0)) > self.max_gyro_mean
-                or abs(np.linalg.norm(mean) - GRAVITY) > self.max_accel_dev
-                or a.std(axis=0).max() > self.max_accel_std):
+        self.stats = (float(g.std(axis=0).max()), float(np.linalg.norm(g.mean(axis=0))),
+                      float(abs(np.linalg.norm(mean) - GRAVITY)), float(a.std(axis=0).max()))
+        if (self.stats[0] > self.max_gyro_std or self.stats[1] > self.max_gyro_mean
+                or self.stats[2] > self.max_accel_dev or self.stats[3] > self.max_accel_std):
             return None
         return -mean / np.linalg.norm(mean)
 
@@ -248,6 +250,7 @@ class CuvslamVio:
         self.tracker = cuvslam.Tracker(self._build_rig(rig), cfg)
         self.R_left_imu = np.asarray(rig.T_left_imu, float)[:3, :3]
         self.leveller = Leveller(level_window_s)
+        self.hover_leveller = None    # after restart(): see there
         self.continuity_m, self.continuity_deg = continuity_m, continuity_deg
         # cuVSLAM's pose covariance is the uncertainty of the pose relative to the
         # start, and before its IMU initialises it grows without bound on a vehicle
@@ -311,6 +314,16 @@ class CuvslamVio:
         ground: a track started near the ground stays mis-scaled."""
         self.tracker = self.cuvslam.Tracker(self._build_rig(self.rig), self._cfg)
         self.leveller = Leveller(self._level_window_s)
+        # In flight the IMU is never still enough for the strict leveller, and
+        # cuVSLAM's own gravity needs motion to initialise (none in a hover: in
+        # SITL it never came within 15 s). So after a restart the world may also
+        # be levelled from a 1 s IMU average while roughly hovering: the mean
+        # specific force is gravity to within the mean acceleration
+        # (0.1 m/s^2 -> 0.6 deg). The gyro's spread is not checked: rotor
+        # vibration makes it large in any hover (SITL's: 1.8-1.9 rad/s std with
+        # a 0.04-0.09 rad/s mean); its mean says whether the aircraft is turning.
+        self.hover_leveller = Leveller(window_s=1.0, max_gyro_std=math.inf, max_gyro_mean=0.25,
+                                       max_accel_dev=0.6, max_accel_std=1.5)
         self.R_L_w = self.p0_w = self.levelled_by = None
         self._was_lost = False
         self._last_good = None
@@ -326,6 +339,8 @@ class CuvslamVio:
             return False
         self._last_imu_ns = s.t_ns
         self.leveller.add(s)
+        if self.hover_leveller is not None:
+            self.hover_leveller.add(s)
         if self.inertial:
             m = self.cuvslam.ImuMeasurement()
             m.timestamp_ns = int(s.t_ns)
@@ -355,7 +370,10 @@ class CuvslamVio:
         out.raw_world_from_rig = T_w_rig
         if self.R_L_w is None and not self._level(T_w_rig):
             self.stats['waiting_level'] += 1
-            out.why = 'waiting to level (keep the camera still)'
+            hl = self.hover_leveller
+            out.why = ('waiting to level (keep the camera still)' if hl is None or hl.stats is None else
+                       'waiting to level in flight: gyro std %.3f, |gyro mean| %.3f rad/s, accel dev %.2f, '
+                       'std %.2f m/s^2' % hl.stats)
             return out
         if self._was_lost:
             self._check_continuity(T_w_rig)
@@ -390,9 +408,13 @@ class CuvslamVio:
             g_rig, how = self.R_left_imu @ g_imu, 'still IMU'
         else:
             g = self.tracker.get_last_gravity() if self.inertial else None
-            if g is None:
+            g_hover = None if self.hover_leveller is None else self.hover_leveller.gravity_imu()
+            if g is not None:
+                g_rig, how = np.asarray(g, float), "cuVSLAM's gravity estimate"
+            elif g_hover is not None:
+                g_rig, how = self.R_left_imu @ g_hover, 'IMU average in flight'
+            else:
                 return False
-            g_rig, how = np.asarray(g, float), "cuVSLAM's gravity estimate"
         g_w = R_w_rig @ (g_rig / np.linalg.norm(g_rig))
         self.R_L_w = level_rotation(g_w, R_w_rig @ np.array([0.0, 0.0, 1.0]),
                                     R_w_rig @ np.array([0.0, -1.0, 0.0]))
