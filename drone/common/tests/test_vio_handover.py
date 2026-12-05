@@ -439,13 +439,17 @@ class FallbackRig:
 
     def drop(self):
         self.bridge.trip('stalled: no sample for 0.27 s')   # the bridge's thread, no tick
-        assert self.f.state == vh.FALLBACK and self.fc.sets[-1] == 2
+        assert self.f.state == vh.FALLBACK and self.fc.sets[-1] == 2 and self.f.on_set == 0
 
 
-def test_fallback_starts_on_the_vio_without_commands_or_anchor():
+def test_fallback_starts_on_the_vio_with_one_acked_command_and_no_anchor():
     r = FallbackRig()
+    r.bridge.healthy = False
     r.tick(5)
-    assert r.f.state == vh.VIO and r.fc.sets == [] and r.bridge.anchors == []
+    assert r.f.state == vh.INIT and r.fc.sets == []
+    r.bridge.healthy = True
+    r.tick(5)
+    assert r.f.state == vh.VIO and r.fc.sets == [1] and r.f.on_set == 1 and r.bridge.anchors == []
 
 
 def test_fallback_drops_to_flow_at_once_and_confirms_with_an_ack():
@@ -453,7 +457,7 @@ def test_fallback_drops_to_flow_at_once_and_confirms_with_an_ack():
     r.tick()
     r.drop()
     r.tick()
-    assert r.fc.sets == [2, 2] and r.f.on_set == 2
+    assert r.fc.sets == [1, 2, 2] and r.f.on_set == 2
 
 
 def test_fallback_return_with_the_tracker_surviving_keeps_the_boot_world():

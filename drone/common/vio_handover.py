@@ -502,7 +502,8 @@ class VioFallback:
     (EK3_SRC_OPTIONS 0).
 
       * At start the EKF has used the VIO since boot: its world is the VIO's
-        (no anchor). The sidecar's reset counter then is the anchor's.
+        (no anchor). Once the VIO is healthy, select `vio_set` (ACKed); the
+        sidecar's reset counter then is the anchor's.
       * VIO unhealthy: set `fallback_set` at once, sent without the link lock
         (the bridge's own thread), then confirmed with an ACKed command.
       * Healthy again for `settle_s`, with the VIO's horizontal speed within
@@ -582,7 +583,9 @@ class VioFallback:
             self._send_fallback(f"VIO unhealthy: {self.bridge.health()['reason']}")
             return self.state
         if self.state == INIT:
-            if healthy:
+            # the FC's boot default is set 1; select vio_set anyway, ACKed, so that
+            # on_set says what the FC accepted (re-selecting the active set resets nothing)
+            if healthy and now - self._last_cmd_t > 1.0 and self._command(cfg.vio_set, 'start-up'):
                 self._anchor_epoch = self._epoch()
                 self.state = VIO
                 self._event('VIO is the source from boot', sidecar_reset_counter=self._anchor_epoch)
