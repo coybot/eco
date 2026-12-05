@@ -1,0 +1,118 @@
+From 84cd45791342555b20d61a8c173dbcde087f516b Mon Sep 17 00:00:00 2001
+From: ys1382 <ys1382@gmail.com>
+Date: Fri, 4 Dec 2026 16:15:50 -0800
+Subject: [PATCH 3/4] Copter: NFLY_ parameters and per-loop AC_NeuralFly update
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ ArduCopter/Copter.cpp     |  4 ++++
+ ArduCopter/Copter.h       |  3 +++
+ ArduCopter/Parameters.cpp |  6 ++++++
+ ArduCopter/Parameters.h   |  6 ++++++
+ ArduCopter/neuralfly.cpp  | 12 ++++++++++++
+ ArduCopter/wscript        |  3 ++-
+ 6 files changed, 33 insertions(+), 1 deletion(-)
+ create mode 100644 ArduCopter/neuralfly.cpp
+
+diff --git a/ArduCopter/Copter.cpp b/ArduCopter/Copter.cpp
+index 3b8f3903cf..9bb14b8412 100644
+--- a/ArduCopter/Copter.cpp
++++ b/ArduCopter/Copter.cpp
+@@ -132,6 +132,10 @@ const AP_Scheduler::Task Copter::scheduler_tasks[] = {
+     FAST_TASK(read_inertia),
+     // check if ekf has reset target heading or position
+     FAST_TASK(check_ekf_reset),
++#if AP_NEURALFLY_ENABLED
++    // Neural-Fly wind adaptation: residual feedforward for this loop's position controller
++    FAST_TASK(update_neuralfly),
++#endif
+     // run the attitude controllers
+     FAST_TASK(update_flight_mode),
+     // update home from EKF if necessary
+diff --git a/ArduCopter/Copter.h b/ArduCopter/Copter.h
+index 90bee852df..46eb8f1313 100644
+--- a/ArduCopter/Copter.h
++++ b/ArduCopter/Copter.h
+@@ -717,6 +717,9 @@ private:
+     void init_simple_bearing();
+     void update_super_simple_bearing(bool force_update);
+     void read_AHRS(void);
++#if AP_NEURALFLY_ENABLED
++    void update_neuralfly();
++#endif
+     void update_altitude();
+     bool get_wp_distance_m(float &distance) const override;
+     bool get_wp_bearing_deg(float &bearing) const override;
+diff --git a/ArduCopter/Parameters.cpp b/ArduCopter/Parameters.cpp
+index 61ce1fe829..593d12143d 100644
+--- a/ArduCopter/Parameters.cpp
++++ b/ArduCopter/Parameters.cpp
+@@ -1169,6 +1169,12 @@ const AP_Param::GroupInfo ParametersG2::var_info2[] = {
+     // @Increment: 0.1
+     AP_GROUPINFO("PILOT_TKO_ALT_M", 20, ParametersG2, pilot_takeoff_alt_m, PILOT_TKO_ALT_M_DEFAULT),
+ 
++#if AP_NEURALFLY_ENABLED
++    // @Group: NFLY_
++    // @Path: ../libraries/AC_NeuralFly/AC_NeuralFly.cpp
++    AP_SUBGROUPINFO(neuralfly, "NFLY_", 21, ParametersG2, AC_NeuralFly),
++#endif
++
+     // ID 62 is reserved for the AP_SUBGROUPEXTENSION
+ 
+     AP_GROUPEND
+diff --git a/ArduCopter/Parameters.h b/ArduCopter/Parameters.h
+index 3e8a30d6d0..79c1ffec75 100644
+--- a/ArduCopter/Parameters.h
++++ b/ArduCopter/Parameters.h
+@@ -14,6 +14,7 @@ class ModeRTL;
+ #if WEATHERVANE_ENABLED
+  #include <AC_AttitudeControl/AC_WeatherVane.h>
+ #endif
++#include <AC_NeuralFly/AC_NeuralFly.h>
+ 
+ // Global parameter class.
+ //
+@@ -686,6 +687,11 @@ public:
+     AP_Int8 att_enable;
+     AP_Int8 att_decimation;
+ 
++#if AP_NEURALFLY_ENABLED
++    // Neural-Fly wind adaptation
++    AC_NeuralFly neuralfly;
++#endif
++
+ #if AP_RC_TRANSMITTER_TUNING_ENABLED
+     // second transmitter channel for tuning:
+     AP_Int8 rc_tuning2_param;
+diff --git a/ArduCopter/neuralfly.cpp b/ArduCopter/neuralfly.cpp
+new file mode 100644
+index 0000000000..e196c05782
+--- /dev/null
++++ b/ArduCopter/neuralfly.cpp
+@@ -0,0 +1,12 @@
++#include "Copter.h"
++
++#if AP_NEURALFLY_ENABLED
++// Neural-Fly wind adaptation (libraries/AC_NeuralFly). Runs every main loop before the
++// flight mode so the position controller uses this loop's feedforward.
++void Copter::update_neuralfly()
++{
++    const bool flying = motors->armed() && !ap.land_complete;
++    g2.neuralfly.update(flying);
++    pos_control->set_residual_accel_ff_NED_mss(g2.neuralfly.get_accel_ff_ned_mss(), g2.neuralfly.ff_active());
++}
++#endif
+diff --git a/ArduCopter/wscript b/ArduCopter/wscript
+index 63cf310edd..5cd9472de7 100644
+--- a/ArduCopter/wscript
++++ b/ArduCopter/wscript
+@@ -24,7 +24,8 @@ def build(bld):
+             'AP_Devo_Telem',
+             'AC_AutoTune',
+             'AP_KDECAN',
+-            'AP_SurfaceDistance'
++            'AP_SurfaceDistance',
++            'AC_NeuralFly',
+         ],
+     )
+ 

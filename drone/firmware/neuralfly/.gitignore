@@ -1,0 +1,5 @@
+rust/target/
+.venv/
+# SITL flights, logs, trained checkpoints: local only (regenerate with the justfile)
+data/
+runs/

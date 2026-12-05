@@ -1,0 +1,36 @@
+From 2274cbac2d23b1ef1c07b9bf11671e9f4311f435 Mon Sep 17 00:00:00 2001
+From: ys1382 <ys1382@gmail.com>
+Date: Fri, 4 Dec 2026 16:15:50 -0800
+Subject: [PATCH 4/4] waf: link the neuralfly Rust static library when
+ NFLY_RUST_LIB is set at configure
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Tools/ardupilotwaf/boards.py | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/Tools/ardupilotwaf/boards.py b/Tools/ardupilotwaf/boards.py
+index c415f289e5..8471ae0306 100644
+--- a/Tools/ardupilotwaf/boards.py
++++ b/Tools/ardupilotwaf/boards.py
+@@ -279,6 +279,20 @@ class Board:
+                 env.CFLAGS += ['-D%s=%s' % (n, v)]
+                 env.CXXFLAGS += ['-D%s=%s' % (n, v)]
+ 
++        # Neural-Fly wind adaptation (libraries/AC_NeuralFly) is compiled in only when the
++        # neuralfly Rust static library is given at configure time:
++        #   NFLY_RUST_LIB=/path/to/libneuralfly.a ./waf configure --board ...
++        nfly_lib = os.environ.get('NFLY_RUST_LIB')
++        if nfly_lib:
++            nfly_lib = os.path.abspath(nfly_lib)
++            if not os.path.isfile(nfly_lib):
++                cfg.fatal('NFLY_RUST_LIB not found: %s' % nfly_lib)
++            cfg.msg('Neural-Fly Rust library', nfly_lib)
++            env.DEFINES.update(AP_NEURALFLY_ENABLED=1)
++            # LDFLAGS come last on the link line, after the vehicle's own static
++            # libraries, which GNU ld needs to resolve their nf_* references.
++            env.LDFLAGS += [nfly_lib]
++
+         env.CFLAGS += [
+             '-ffunction-sections',
+             '-fdata-sections',

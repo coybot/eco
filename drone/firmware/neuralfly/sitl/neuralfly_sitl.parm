@@ -1,0 +1,7 @@
+# SITL settings for the Neural-Fly runs, loaded after ArduPilot's copter.parm.
+# X quad like the aircraft (sim model "x"); log only while armed.
+FRAME_TYPE 1
+LOG_DISARMED 0
+# 45 deg lean limit for every arm: at the default 30 deg the SITL quad cannot hold
+# position in a 12 m/s wind (it saturates at 30 deg and drifts away, measured 2026-12-04).
+ATC_ANGLE_MAX 45

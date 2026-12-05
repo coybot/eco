@@ -1,0 +1,87 @@
+From c9704cf79879ef68873031beaeff97095137faa0 Mon Sep 17 00:00:00 2001
+From: ys1382 <ys1382@gmail.com>
+Date: Fri, 4 Dec 2026 16:15:50 -0800
+Subject: [PATCH 2/4] AC_PosControl: optional residual acceleration feedforward
+ (AP_NEURALFLY_ENABLED)
+
+When active, the predicted residual acceleration is subtracted from the
+horizontal acceleration target before the lean-angle limit, and compensated
+with thrust (throttle_hover/g per m/s^2) in the vertical controller.
+Inactive (or not compiled in): unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ libraries/AC_AttitudeControl/AC_PosControl.cpp | 15 +++++++++++++++
+ libraries/AC_AttitudeControl/AC_PosControl.h   | 12 ++++++++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/libraries/AC_AttitudeControl/AC_PosControl.cpp b/libraries/AC_AttitudeControl/AC_PosControl.cpp
+index 1f659c1148..70d1d3bb90 100644
+--- a/libraries/AC_AttitudeControl/AC_PosControl.cpp
++++ b/libraries/AC_AttitudeControl/AC_PosControl.cpp
+@@ -759,6 +759,13 @@ void AC_PosControl::NE_update_controller()
+     _accel_target_ned_mss.xy() = accel_target_ne_mss;
+     _accel_target_ned_mss.xy() += _accel_desired_ned_mss.xy() + _accel_offset_ned_mss.xy();
+ 
++#if AP_NEURALFLY_ENABLED
++    // remove the predicted residual (wind) acceleration so the lean angle produces the target
++    if (_residual_accel_ff_active) {
++        _accel_target_ned_mss.xy() -= _residual_accel_ff_ned_mss.xy();
++    }
++#endif
++
+     // limit acceleration using maximum lean angles
+     const float angle_max_rad = MIN(_attitude_control.get_althold_lean_angle_max_rad(), get_lean_angle_max_rad());
+     const float accel_max_mss = angle_rad_to_accel_mss(angle_max_rad);
+@@ -1132,6 +1139,14 @@ void AC_PosControl::D_update_controller()
+     }
+     thrust_d_norm -= _motors.get_throttle_hover();
+ 
++#if AP_NEURALFLY_ENABLED
++    // a predicted residual acceleration along D needs this much extra upward thrust
++    // (thrust per m/s² is throttle_hover / g)
++    if (_residual_accel_ff_active) {
++        thrust_d_norm -= _residual_accel_ff_ned_mss.z * _motors.get_throttle_hover() / GRAVITY_MSS;
++    }
++#endif
++
+     // Actuator commands
+ 
+     // Send final throttle output to attitude controller (includes angle boost)
+diff --git a/libraries/AC_AttitudeControl/AC_PosControl.h b/libraries/AC_AttitudeControl/AC_PosControl.h
+index 129f7eb3d1..93250d4bf6 100644
+--- a/libraries/AC_AttitudeControl/AC_PosControl.h
++++ b/libraries/AC_AttitudeControl/AC_PosControl.h
+@@ -11,6 +11,7 @@
+ #include <AC_PID/AC_PID_Basic.h>    // PID library (1-axis)
+ #include <AC_PID/AC_PID_2D.h>       // PID library (2-axis)
+ #include <AP_Scripting/AP_Scripting_config.h>
++#include <AC_NeuralFly/AC_NeuralFly_config.h>
+ #include "AC_AttitudeControl.h"     // Attitude control library
+ 
+ #include <AP_Logger/LogStructure.h>
+@@ -487,6 +488,13 @@ public:
+     // Returns current NED acceleration offset in m/s².
+     const Vector3f& get_accel_offset_NED_mss() const { return _accel_offset_ned_mss; }
+ 
++#if AP_NEURALFLY_ENABLED
++    // Sets the predicted residual (wind/aerodynamic) acceleration in NED m/s² from
++    // AC_NeuralFly. While active it is removed from the horizontal acceleration target and
++    // compensated with thrust vertically. While inactive the controller is unchanged.
++    void set_residual_accel_ff_NED_mss(const Vector3f& accel_ned_mss, bool active) { _residual_accel_ff_ned_mss = accel_ned_mss; _residual_accel_ff_active = active; }
++#endif
++
+     // Sets vertical position offset in meters relative to EKF origin in meters, Down-positive.
+     void set_pos_offset_D_m(float pos_offset_d_m) { _pos_offset_ned_m.z = pos_offset_d_m; }
+ 
+@@ -770,6 +778,10 @@ protected:
+     Vector3f    _vel_offset_ned_ms;             // velocity offset in NED m/s calculated by pos_to_rate step. This offset moves towards _vel_offset_target_ned_ms
+     Vector3f    _accel_offset_target_ned_mss;   // acceleration offset target in m/s² in NED frame
+     Vector3f    _accel_offset_ned_mss;          // acceleration offset in NED m/s²
++#if AP_NEURALFLY_ENABLED
++    Vector3f    _residual_accel_ff_ned_mss;     // predicted residual acceleration in NED m/s² (AC_NeuralFly)
++    bool        _residual_accel_ff_active = false; // true when _residual_accel_ff_ned_mss is applied
++#endif
+     uint32_t    _posvelaccel_offset_target_ne_ms;   // system time that pos, vel, accel targets were set (used to implement timeouts)
+     uint32_t    _posvelaccel_offset_target_d_ms;    // system time that pos, vel, accel targets were set (used to implement timeouts)
+ 
