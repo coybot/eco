@@ -197,20 +197,21 @@ def test_descent_is_limited_so_the_aircraft_stops_at_the_floor():
     pol = FakePolicy([0.0, 0.0, 0.0, 0.0])                     # free fall: wants to descend
     ctl = dp.DepthnavController(policy=pol, image_fn=lambda: np.full((72, 128), 10.0),
                                 control_dt=0.1)
-    # v^2/(2a) + v a/(2j) = h with a = 1, j = 2: 1 m above the floor -> 1.19 m/s
-    assert ctl.max_descent_mps(1.8) == pytest.approx(1.186, abs=1e-3)
     assert ctl.max_descent_mps(0.8) == 0.0 and ctl.max_descent_mps(0.3) == 0.0
-    a = ctl(_agent(pos=(0, 0, 1.0), vel=(0, 0, -2.0)), _obs())
-    assert a[2] == pytest.approx(-ctl.max_descent_mps(1.0), abs=1e-6)   # 0.2 m left: slow
-    assert -0.6 < a[2] < 0.0
-    # stopping from that speed under the fitted vertical response stays above the floor
-    v, acc, z, dt = float(a[2]), 0.0, 1.0, 0.02
-    for _ in range(300):
-        acc += float(np.clip((0.0 - v) / 0.2 - acc, -2.0 * dt, 2.0 * dt))
-        acc = float(np.clip(acc, -1.0, 1.0))
-        v += acc * dt
-        z += v * dt
-        assert z > 0.8 - 0.05
+    lim = [ctl.max_descent_mps(z) for z in (1.0, 1.5, 2.5, 4.0)]
+    assert all(b > a > 0 for a, b in zip(lim, lim[1:]))
+    a = ctl(_agent(pos=(0, 0, 1.2), vel=(0, 0, -2.0)), _obs())
+    assert a[2] == pytest.approx(-ctl.max_descent_mps(1.2), abs=1e-6)
+    # worst case for every height: start at that limit, still accelerating down at full
+    # rate, under the fitted response (tau 0.2 s, 1 m/s^2, 2 m/s^3): stays above the floor
+    for z0 in (1.0, 1.5, 2.5, 4.0, 6.0):
+        v, acc, z, dt = -ctl.max_descent_mps(z0), -1.0, z0, 0.005
+        for _ in range(4000):
+            acc += float(np.clip((0.0 - v) / 0.2 - acc, -2.0 * dt, 2.0 * dt))
+            acc = float(np.clip(acc, -1.0, 1.0))
+            v += acc * dt
+            z += v * dt
+            assert z > 0.8 - 0.03, z0
     # descent_decel_mps2=None: the old rule (stop only below the floor)
     old = dp.DepthnavController(policy=FakePolicy([0.0] * 4), descent_decel_mps2=None,
                                 image_fn=lambda: np.full((72, 128), 10.0), control_dt=0.1)

@@ -43,10 +43,11 @@ integrating its acceleration into a velocity reference held within ``leash_mps``
 the measured velocity and capped at the class speed. The reference is rotated into
 the body frame; yaw rate is ``yaw_gain`` x the heading error, capped at the class's
 yaw rate. Descent is limited so the aircraft can stop by ``altitude_floor_m``: the
-descent speed is at most what a vertical deceleration of ``descent_decel_mps2`` with a
-jerk limit of ``descent_jerk_mps3`` can stop in the height left above the floor
-(ArduCopter's fitted vertical response: 1.0 m/s^2, 2.0 m/s^3; a plain "no descent below
-the floor" overshot it by about 0.8 m in SITL and touched the ground). ArduPilotActuator
+descent speed is at most one from which ArduCopter's fitted vertical response (lag
+``descent_tau_s``, acceleration ``descent_decel_mps2``, jerk ``descent_jerk_mps3``: 0.2 s,
+1.0 m/s^2, 2.0 m/s^3), starting in the worst case still accelerating downward at full
+rate, stops within the height left above the floor. A plain "no descent below the floor"
+overshot it by about 0.8 m in SITL and touched the ground. ArduPilotActuator
 applies its own speed, yaw-rate and altitude limits on top.
 
 Align first. depthnav's episodes always start facing the goal (spawn heading = goal
@@ -65,6 +66,7 @@ Python 3.8 (JetPack 5): numpy + onnxruntime only.
 """
 from __future__ import annotations
 
+import functools
 import math
 from pathlib import Path
 from typing import Callable, Optional
@@ -247,6 +249,27 @@ def default_onnx_path() -> Path:
     return here.parent / "models" / DEFAULT_ONNX
 
 
+@functools.lru_cache(maxsize=8)
+def _stopping_table(a_max: float, j_max: float, tau: float, dt: float = 0.01,
+                    v_top: float = 5.0):
+    """Stopping distance of the fitted vertical response (zero setpoint, lag tau, accel
+    and jerk limits) from each descent speed, starting at full downward acceleration.
+    Returns (speeds, distances), both increasing."""
+    speeds = np.linspace(0.0, v_top, 101)
+    dists = []
+    for v0 in speeds:
+        v, a, d = -v0, -a_max, 0.0
+        for _ in range(int(30.0 / dt)):
+            if v >= 0.0 and a >= 0.0:
+                break
+            a += float(np.clip((0.0 - v) / tau - a, -j_max * dt, j_max * dt))
+            a = float(np.clip(a, -a_max, a_max))
+            v += a * dt
+            d += max(0.0, -v) * dt
+        dists.append(d)
+    return speeds, np.maximum.accumulate(np.asarray(dists))
+
+
 class DepthnavController:
     """``l5_core.Controller``-shaped: ``ctl(agent, obs) -> [vx, vy, vz, yaw_rate]``
     (body fwd/left/up, m/s; ENU yaw rate, rad/s), for a HOLONOMIC_3D class.
@@ -272,7 +295,8 @@ class DepthnavController:
                  mount_pitch_deg: float = 0.0, near_m: float = 0.05, far_m: float = 10.0,
                  max_frame_age_s: float = 0.5, leash_mps: float = 1.0, yaw_gain: float = 4.0,
                  altitude_floor_m: float = 0.8, descent_decel_mps2: Optional[float] = 1.0,
-                 descent_jerk_mps3: Optional[float] = 2.0, threads: int = 1,
+                 descent_jerk_mps3: float = 2.0, descent_tau_s: float = 0.2,
+                 threads: int = 1,
                  align_first_rad: Optional[float] = 0.35,
                  image_fn: Optional[Callable[[], Optional[np.ndarray]]] = None,
                  clock: Optional[Callable[[], float]] = None, policy=None):
@@ -293,7 +317,8 @@ class DepthnavController:
         self.yaw_gain = float(yaw_gain)
         self.altitude_floor_m = altitude_floor_m
         self.descent_decel = descent_decel_mps2
-        self.descent_jerk = descent_jerk_mps3
+        self._stop_v, self._stop_d = (None, None) if descent_decel_mps2 is None else \
+            _stopping_table(descent_decel_mps2, descent_jerk_mps3, descent_tau_s)
         self.align_first_rad = align_first_rad
         self.clock = clock or time.monotonic
         self._goal = None
@@ -332,18 +357,15 @@ class DepthnavController:
                               mount_pitch_rad=self.mount_pitch, near=self.near, far=self.far)
 
     def max_descent_mps(self, alt_m: float) -> float:
-        """Fastest descent (m/s, >= 0) from which the aircraft still stops at the floor:
-        v^2 / (2 a) + v a / (2 j) = h  ->  v = (-a^2/j + sqrt(a^4/j^2 + 8 a h)) / 2.
-        Without a deceleration it is the old rule: no descent below the floor."""
+        """Fastest descent (m/s, >= 0) from which the aircraft still stops at the floor
+        (see the module docstring). Without a deceleration it is the old rule: no descent
+        below the floor, any descent above it."""
         h = alt_m - float(self.altitude_floor_m)
         if h <= 0.0:
             return 0.0
-        a = self.descent_decel
-        if a is None:
+        if self._stop_v is None:
             return float("inf")
-        j = self.descent_jerk
-        b = a * a / j if j else 0.0
-        return 0.5 * (-b + math.sqrt(b * b + 8.0 * a * h))
+        return float(np.interp(h, self._stop_d, self._stop_v))
 
     # ------------------------------------------------------------------ control
     def __call__(self, agent, obs) -> np.ndarray:
@@ -428,7 +450,7 @@ def build_controller(spec: Optional[dict], frame_source: Optional[Callable] = No
     """config -> controller. ``spec`` is ``autonomy_fallback.controller``:
     ``None`` / ``{type: potential_field}`` -> l5_core.reactive_goto_controller() (default);
     ``{type: depthnav, onnx: PATH, target_speed_mps, near_m, far_m, leash_mps,
-    yaw_gain, altitude_floor_m, descent_decel_mps2, descent_jerk_mps3, threads,
+    yaw_gain, altitude_floor_m, descent_decel_mps2, descent_jerk_mps3, descent_tau_s, threads,
     align_first_rad}`` -> DepthnavController."""
     spec = dict(spec or {})
     kind = str(spec.get("type", "potential_field")).lower()
@@ -445,6 +467,7 @@ def build_controller(spec: Optional[dict], frame_source: Optional[Callable] = No
         onnx = str(Path(base_dir) / onnx)
     kw = {k: spec[k] for k in ("target_speed_mps", "near_m", "far_m", "leash_mps", "yaw_gain",
                                "altitude_floor_m", "descent_decel_mps2", "descent_jerk_mps3",
+                               "descent_tau_s",
                                "threads", "max_frame_age_s",
                                "align_first_rad") if k in spec}
     return DepthnavController(onnx_path=onnx, frame_source=frame_source, control_dt=control_dt,
