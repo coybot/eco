@@ -41,6 +41,10 @@ class Detection:
     # Set on detections of another aircraft — the only channel a comms-denied
     # formation has for learning anything about a teammate.
     peer_id: Optional[str] = None
+    # time.time() when the frame behind this detection was captured. A detector that
+    # takes seconds answers about a moment that has passed; follow.py dates sightings
+    # by this rather than by when they arrive.
+    captured_at: Optional[float] = None
 
 
 class Backend(Protocol):
@@ -97,6 +101,47 @@ def world_from_range_bearing(
     return (wx, wy, wz)
 
 
+def world_from_ground_pixel(
+    pose: Optional[Tuple[float, float, float, float]],
+    u: float, v: float, width: int, height: int,
+    vfov_deg: float, pitch_deg: float,
+    mount_fwd: float = 0.0, mount_up: float = 0.0,
+    max_range_m: Optional[float] = None,
+) -> Optional[Tuple[float, float, float]]:
+    """Image pixel (u, v) -> the world point where its ray meets flat ground (z = 0).
+
+    For a box, pass its foot point (bottom centre): where a person or vehicle touches the
+    ground. A camera pitched down knows the depression angle to that point exactly, so with
+    the altitude this beats range-from-box-height (`DistanceEstimator`), which assumes a
+    level camera and a known object height: in the sub-250 follow bench it put people
+    within 0.1 m where box height was about 2 m off.
+
+    `pitch_deg` is the camera's pitch, negative = looking down (Godot's convention);
+    `vfov_deg` the vertical field of view, square pixels assumed. `mount_fwd`/`mount_up`
+    place the camera on the body. Returns None for a ray at or above the horizon, or one
+    landing beyond `max_range_m` (near the horizon a pixel spans tens of metres, so a box
+    there becomes a "person" 150 m away).
+    """
+    if pose is None:
+        return None
+    x, y, z, yaw = pose
+    f = (height / 2.0) / math.tan(math.radians(vfov_deg) / 2.0)
+    xc, yc = (u - width / 2.0) / f, (v - height / 2.0) / f
+    p = math.radians(-pitch_deg)                      # depression, down positive
+    ray_fwd = math.cos(p) - yc * math.sin(p)
+    ray_left = -xc
+    ray_up = -math.sin(p) - yc * math.cos(p)
+    if ray_up >= -1e-3:
+        return None
+    k = (z + mount_up) / -ray_up
+    fwd, left = k * ray_fwd, k * ray_left
+    if max_range_m is not None and math.hypot(fwd, left) > max_range_m:
+        return None
+    fwd += mount_fwd
+    c, s = math.cos(yaw), math.sin(yaw)
+    return (x + c * fwd - s * left, y + s * fwd + c * left, 0.0)
+
+
 class HardwareBackend:
     """Wraps today's on-device path: drone_sdk + PerceptionService + Nav2Bridge.
 
@@ -115,7 +160,22 @@ class HardwareBackend:
     """
 
     def __init__(self, drone_sdk=None, perception=None, nav=None,
-                 vehicle_class: str = "quadcopter", plane_sdk=None):
+                 vehicle_class: str = "quadcopter", plane_sdk=None,
+                 camera_pitch_deg: Optional[float] = None,
+                 camera_vfov_deg: Optional[float] = None,
+                 camera_mount: Tuple[float, float] = (0.0, 0.0),
+                 max_ground_range_m: Optional[float] = 40.0):
+        """With `camera_pitch_deg` and `camera_vfov_deg` set (camera calibrated, pitched
+        down), detections are placed where their box's foot meets the ground
+        (`world_from_ground_pixel`), out to `max_ground_range_m`. Without them, the old
+        range-from-box-size and bearing path is used, unchanged. `camera_mount` is the
+        camera's (forward, up) offset on the body, metres."""
+        self._camera_pitch_deg = camera_pitch_deg
+        self._camera_vfov_deg = camera_vfov_deg
+        self._camera_mount = camera_mount
+        self._max_ground_range_m = max_ground_range_m
+        # Last frame detect() ran on, so a verifier can look again at a detection's box.
+        self.last_frame = None
         self._sdk = drone_sdk
         self._perception = perception
         self._nav = nav
@@ -185,19 +245,35 @@ class HardwareBackend:
         frame = self.capture_frame()
         if frame is None:
             return []
+        captured_at = time.time()
         pose = self.get_pose()
+        self.last_frame = frame
+        ground = self._camera_pitch_deg is not None and self._camera_vfov_deg is not None
+        shape = getattr(frame, "shape", None)
         out = []
         for d in self._perception.detect(frame):
             # PerceptionService.Detection.direction_deg: + = right of center.
             # Backend bearing convention: + = left (body frame, matches contract.py).
             bearing = math.radians(-d.direction_deg)
+            world = None
+            if ground and shape is not None and d.bbox is not None:
+                x1, y1, x2, y2 = d.bbox
+                world = world_from_ground_pixel(
+                    pose, (x1 + x2) / 2.0, y2, shape[1], shape[0],
+                    self._camera_vfov_deg, self._camera_pitch_deg,
+                    self._camera_mount[0], self._camera_mount[1], self._max_ground_range_m)
+                if world is None:
+                    continue          # at or past the horizon / too far to place
+            else:
+                world = world_from_range_bearing(pose, d.distance_m, bearing)
             out.append(Detection(
                 label=d.label,
                 score=d.confidence,
                 bbox=d.bbox,
                 range_m=d.distance_m,
                 bearing_rad=bearing,
-                world_xyz=world_from_range_bearing(pose, d.distance_m, bearing),
+                world_xyz=world,
+                captured_at=captured_at,
             ))
         return out
 

@@ -3098,12 +3098,18 @@ class MissionLoop:
         # Seed the lock from something actually seen this pass, so a follow starts on the
         # right object rather than on whichever match the tracker happens to meet first.
         seed = None
+        seed_seen_at = None
+        seed_label = None
         fresh = [d for d in (self._last_detections or [])
                  if labels_match(d.label, target) or labels_match(target, d.label)]
         for d in fresh:
             world = getattr(d, "world_xyz", None)
             if world is not None and len(world) >= 2:
                 seed = (float(world[0]), float(world[1]))
+                # Dated seed: the lock starts on this sighting, not on whatever is nearest
+                # it later (a bystander, once the target has moved on).
+                seed_seen_at = getattr(d, "captured_at", None)
+                seed_label = d.label
                 break
         if seed is None:
             landmark = self.memory.nearest(target)
@@ -3117,8 +3123,12 @@ class MissionLoop:
 
         alt = float(action.alt_m) if action.alt_m is not None else None
         self._report_progress(f"Following {target}")
+        from follow import TargetTracker, TrackerParams
+        tracker = TargetTracker(TrackerParams.for_vehicle(self.vehicle_class),
+                                verify=self._follow_verifier(target, seed_label, backend))
         executor = FollowExecutor(backend, self.vehicle_class, target,
-                                  seed=seed, altitude=alt)
+                                  seed=seed, altitude=alt, tracker=tracker,
+                                  seed_seen_at=seed_seen_at)
         try:
             left = self._time_left()
             leg = self.FOLLOW_LEG_SECONDS if left is None else max(1.0, min(self.FOLLOW_LEG_SECONDS, left))
@@ -3131,6 +3141,11 @@ class MissionLoop:
                 f" ({card['geometry']}, stand-off {card['standoff']:.0f} m)")
         if card["lost_ticks"]:
             note += f", lost sight for {card['lost_ticks']} ticks"
+        if card.get("verified_reacquisitions"):
+            note += (f", re-locked {card['verified_reacquisitions']}x after the VLM"
+                     " confirmed it was the same one")
+        if card.get("rejected_reacquisitions"):
+            note += f", the VLM turned down {card['rejected_reacquisitions']} look-alikes"
         if card["unverified_reacquisitions"]:
             # Say so rather than hide it: without appearance re-identification the lock
             # may have transferred to a different instance of the same label.
@@ -3144,8 +3159,39 @@ class MissionLoop:
             "in_band_fraction": held,
             "lost_ticks": card["lost_ticks"],
             "unverified_reacquisitions": card["unverified_reacquisitions"],
+            "verified_reacquisitions": card.get("verified_reacquisitions", 0),
+            "rejected_reacquisitions": card.get("rejected_reacquisitions", 0),
             "seconds": leg,
         })
+
+    def _follow_verifier(self, target: str, seed_label: Optional[str], backend):
+        """A VLM check for re-locks after a coast, or None when there is nothing to check.
+
+        Only when the target is described by more than its detector class ("person in a
+        red jacket" for a "person" detection): the detector cannot tell instances apart,
+        the VLM can. The crop comes from the frame the detection ran on
+        (`backend.last_frame`), so a backend that does not keep it gets no verifier.
+        """
+        if not seed_label or not hasattr(backend, "last_frame"):
+            return None
+        words = lambda t: set(re.findall(r"[a-z]+", t.lower()))  # noqa: E731
+        if not (words(target) - words(seed_label) - {"the", "a", "an", "in", "with", "of"}):
+            return None
+        vlm = self._get_vlm()
+        if vlm is None or not vlm.is_available():
+            return None
+
+        def verify(obs):
+            crop = _crop_for_check(getattr(backend, "last_frame", None), obs.bbox)
+            if crop is None:
+                return None          # cannot look again: do not re-lock on faith
+            reply = vlm.ask(crop, f"Is this a {target}? Answer only yes or no.", max_tokens=8)
+            ok = bool(reply) and not reply.startswith("Error") and "yes" in reply.lower()
+            backend.log_event("follow_verify", {"target": target, "reply": (reply or "")[:40],
+                                                "accepted": ok})
+            return obs if ok else None
+
+        return verify
 
     def _exec_drop_payload(self, action, backend) -> None:
         """Release the payload, but only on a target confirmed right now.
@@ -3497,3 +3543,23 @@ def test_mission_loop():
 
 if __name__ == "__main__":
     test_mission_loop()
+
+
+def _crop_for_check(frame, bbox, pad: float = 0.6, scale: int = 4):
+    """The detection's box from `frame`, padded and enlarged, for a VLM to look at.
+
+    A person 30 px tall is a few dozen pixels of colour to a 2 B VLM; padding gives it the
+    context and enlarging the crop gives it pixels to read. numpy frames only (the hardware
+    path); anything else returns None and the caller declines the re-lock.
+    """
+    if frame is None or bbox is None or not hasattr(frame, "shape"):
+        return None
+    h, w = frame.shape[:2]
+    x1, y1, x2, y2 = bbox
+    pw, ph = (x2 - x1) * pad + 6, (y2 - y1) * 0.5 * pad + 6
+    xa, xb = max(0, int(x1 - pw)), min(w, int(x2 + pw))
+    ya, yb = max(0, int(y1 - ph)), min(h, int(y2 + ph))
+    if xb <= xa or yb <= ya:
+        return None
+    crop = frame[ya:yb, xa:xb]
+    return crop.repeat(scale, axis=0).repeat(scale, axis=1)

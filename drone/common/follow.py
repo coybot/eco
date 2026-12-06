@@ -26,7 +26,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Optional, Sequence, Tuple
+from typing import Callable, Optional, Sequence, Tuple
 
 try:  # normal on-device layout (drone/common/*.py installed flat)
     from vehicle_class import Kinematics, VehicleClass
@@ -68,6 +68,13 @@ class TargetObservation:
     label: str
     confidence: float
     world_xy: Point
+    # When the frame behind this sighting was captured, on the same clock as the `now`
+    # passed to the tracker. A slow detector delivers its answer seconds after the moment
+    # it describes; dating the sighting by its arrival instead puts the target where it
+    # WAS, now, and the velocity estimate with it.
+    seen_at: Optional[float] = None
+    # Image box, for a `verify` callback that needs to look at the target again.
+    bbox: Optional[tuple] = None
 
 
 # --------------------------------------------------------------------------- policy
@@ -320,23 +327,55 @@ class TargetTracker:
     lucky one.
     """
 
-    def __init__(self, params: Optional[TrackerParams] = None):
+    # A verify call may take seconds (a VLM); check only the likeliest few per update.
+    MAX_VERIFY_PER_UPDATE = 2
+
+    def __init__(self, params: Optional[TrackerParams] = None,
+                 verify: Optional[Callable[[TargetObservation],
+                                           Optional[TargetObservation]]] = None):
+        """`verify`, when given, vets every re-acquisition after a coast.
+
+        Once the target has gone unseen for `reacquire_after`, the prediction has run on
+        alone and the gate no longer vouches for identity, so a candidate inside it is no
+        safer than one outside. Each candidate (nearest the prediction first) is passed to
+        `verify`, which returns None to reject it or an observation to accept. It may return
+        a FRESHER observation than it was given — a check that takes seconds (a VLM call) can
+        carry the confirmed target forward through the frames that arrived meanwhile — and
+        that observation is what the track is re-seeded on, at its own `seen_at`.
+        """
         self.params = params or TrackerParams()
+        self.verify = verify
         self.query: Optional[str] = None
         self.track: Optional[TargetTrack] = None
         self.state = "idle"   # idle | acquiring | tracking | coasting | lost
         self.unverified_reacquisitions = 0
+        self.verified_reacquisitions = 0
+        self.rejected_reacquisitions = 0
         self._seed: Optional[Point] = None
         self._next_id = 1
         self._last_observed_at: Optional[float] = None
 
-    def lock(self, query: str, seed: Optional[Point] = None) -> None:
+    def lock(self, query: str, seed: Optional[Point] = None,
+             seed_seen_at: Optional[float] = None,
+             seed_velocity: Point = (0.0, 0.0)) -> None:
+        """Start following `query`.
+
+        `seed` biases the first pick toward a known sighting. With `seed_seen_at` as well,
+        the track is created on the seed at once, dated when it was seen, instead of on
+        whichever candidate is nearest the seed later. That later pick has no gate: by the
+        time a slow detector (or a VLM that confirmed the target) hands over the seed, the
+        target may have moved on and a bystander be the nearest thing to where it was.
+        """
         self.query = query
         self._seed = seed
         self.track = None
         self._last_observed_at = None
         self.unverified_reacquisitions = 0
+        self.verified_reacquisitions = 0
+        self.rejected_reacquisitions = 0
         self.state = "acquiring"
+        if seed is not None and seed_seen_at is not None:
+            self._start_track(seed, seed_seen_at, seed_velocity, 1.0)
 
     def release(self) -> None:
         self.query = None
@@ -358,25 +397,39 @@ class TargetTracker:
         p = self.params
         candidates = [o for o in observations
                       if o.confidence >= p.min_confidence and labels_match(self.query, o.label)]
+        # Date this batch by when its frame was captured, never before the last sighting.
+        seen = self._seen_time(candidates, now)
 
         if self.track is None:
             picked = self._initial_pick(candidates)
             if picked is not None:
-                self.track = TargetTrack(id=self._next_id, position=picked.world_xy,
-                                         velocity=(0.0, 0.0), last_seen_at=now,
-                                         confidence=picked.confidence)
-                self._next_id += 1
-                self._last_observed_at = now
-                self.state = "tracking"
+                self._start_track(picked.world_xy, seen, (0.0, 0.0), picked.confidence)
             return self.track
 
-        unseen_for = now - (self._last_observed_at
-                            if self._last_observed_at is not None else self.track.last_seen_at)
+        last = (self._last_observed_at
+                if self._last_observed_at is not None else self.track.last_seen_at)
+        unseen_for = seen - last
         predicted = self.track.predicted_position(unseen_for)
+
+        if self.verify is not None and candidates and unseen_for >= p.reacquire_after:
+            nearest_first = sorted(candidates, key=lambda o: _dist(o.world_xy, predicted))
+            for obs in nearest_first[:self.MAX_VERIFY_PER_UPDATE]:
+                confirmed = self.verify(obs)
+                if confirmed is None:
+                    self.rejected_reacquisitions += 1
+                    continue
+                self.verified_reacquisitions += 1
+                at = confirmed.seen_at if confirmed.seen_at is not None else seen
+                # Start at rest: the old velocity is from before the coast and may be
+                # wrong now (a runner who stopped under cover); the next sightings re-estimate.
+                self._start_track(confirmed.world_xy, max(at, last), (0.0, 0.0),
+                                  confirmed.confidence, keep_id=True)
+                return self.track
+            candidates = []
 
         gated = _nearest(predicted, candidates, p.association_radius)
         if gated is not None:
-            self._apply(gated, now, unseen_for)
+            self._apply(gated, seen, unseen_for)
             return self.track
 
         # Nothing inside the gate: coast on the prediction while the lock is fresh.
@@ -384,13 +437,36 @@ class TargetTracker:
             fallback = _nearest(predicted, candidates, float("inf"))
             if fallback is not None:
                 self.unverified_reacquisitions += 1
-                self._apply(fallback, now, unseen_for)
+                self._apply(fallback, seen, unseen_for)
                 return self.track
 
-        self.state = "lost" if unseen_for >= p.lose_after else "coasting"
+        # Coasting and loss run on the real clock, not on the sightings' capture times.
+        self.state = "lost" if now - last >= p.lose_after else "coasting"
         return self.track
 
     # -- internals ---------------------------------------------------------
+    def _seen_time(self, candidates, now: float) -> float:
+        stamps = [o.seen_at for o in candidates if o.seen_at is not None]
+        if not stamps:
+            return now
+        seen = min(max(stamps), now)
+        if self._last_observed_at is not None:
+            seen = max(seen, self._last_observed_at)
+        return seen
+
+    def _start_track(self, position: Point, at: float, velocity: Point,
+                     confidence: float, keep_id: bool = False) -> None:
+        if keep_id and self.track is not None:
+            track_id = self.track.id
+        else:
+            track_id = self._next_id
+            self._next_id += 1
+        self.track = TargetTrack(id=track_id, position=tuple(position),
+                                 velocity=tuple(velocity), last_seen_at=at,
+                                 confidence=confidence)
+        self._last_observed_at = at
+        self.state = "tracking"
+
     def _initial_pick(self, candidates):
         if not candidates:
             return None
@@ -469,26 +545,42 @@ class FollowExecutor:
                  standoff: Optional[float] = None,
                  altitude: Optional[float] = None,
                  params: Optional[FollowParams] = None,
-                 tracker: Optional[TargetTracker] = None):
+                 tracker: Optional[TargetTracker] = None,
+                 seed_seen_at: Optional[float] = None,
+                 clock: Callable[[], float] = time.time):
+        """`seed_seen_at` dates the seed (see `TargetTracker.lock`). `clock` is the time
+        source for `step`/`run`; a sim passes its own so everything runs on sim time."""
         self.backend = backend
+        self.clock = clock
         self.vc = vehicle_class
         self.params = params or FollowParams.for_vehicle(vehicle_class, standoff, altitude)
         self.policy = FollowPolicy(self.params)
         self.tracker = tracker or TargetTracker(TrackerParams.for_vehicle(vehicle_class))
-        self.tracker.lock(query, seed)
+        self.tracker.lock(query, seed, seed_seen_at=seed_seen_at)
         self.query = query
         self.samples: list = []          # (t, range_to_target) for scoring
         self.last_output: Optional[FollowOutput] = None
+        # How long each command will stand before the next one: at least a tick, and as
+        # long as detect() took, since a blocking detector holds the loop (3.3 s on a Pi
+        # Zero 2 W). Commands are sized so they do not overshoot over that hold.
+        self._tick_s = 0.25
+        self._detect_s = 0.0
 
     # -- one tick ----------------------------------------------------------
     def step(self, now: Optional[float] = None) -> str:
-        now = time.time() if now is None else now
+        now = self.clock() if now is None else now
         pose = self.backend.get_pose()
         if pose is None:
             return "no_pose"
         x, y, z, yaw = pose
 
-        self.tracker.update(self._observations(), now=now)
+        t0 = self.clock()
+        observations = self._observations()
+        self._detect_s = max(0.0, self.clock() - t0)
+        # Sightings without a capture time are dated at the start of the step (when a
+        # blocking detect() grabbed its frame); steering uses the time after detect().
+        self.tracker.update(observations, now=now)
+        now += self._detect_s
         track = self.tracker.track
         if track is None:
             self._command_hold(z)
@@ -506,10 +598,11 @@ class FollowExecutor:
     def run(self, duration_s: float, tick_hz: float = 5.0,
             should_stop=None) -> dict:
         """Follow for `duration_s`, then stop. Returns a scorecard the sim tests assert on."""
-        deadline = time.time() + duration_s
+        deadline = self.clock() + duration_s
         period = 1.0 / max(tick_hz, 0.1)
+        self._tick_s = period
         states = []
-        while time.time() < deadline:
+        while self.clock() < deadline:
             state = self.step()
             states.append(state)
             if should_stop is not None and should_stop(self):
@@ -538,6 +631,8 @@ class FollowExecutor:
             "max_range": max(ranges) if ranges else None,
             "track_id": self.tracker.track.id if self.tracker.track else None,
             "unverified_reacquisitions": self.tracker.unverified_reacquisitions,
+            "verified_reacquisitions": self.tracker.verified_reacquisitions,
+            "rejected_reacquisitions": self.tracker.rejected_reacquisitions,
             "final_state": states[-1] if states else self.tracker.state,
             "lost_ticks": sum(1 for s in states if s == "lost"),
         }
@@ -567,8 +662,26 @@ class FollowExecutor:
                 continue
             out.append(TargetObservation(label=getattr(d, "label", ""),
                                          confidence=float(getattr(d, "score", 0.0) or 0.0),
-                                         world_xy=(float(world[0]), float(world[1]))))
+                                         world_xy=(float(world[0]), float(world[1])),
+                                         seen_at=getattr(d, "captured_at", None),
+                                         bbox=getattr(d, "bbox", None)))
         return out
+
+    @property
+    def hold_s(self) -> float:
+        """Seconds the next command will stand: a tick, or the detector's time if longer."""
+        return max(self._tick_s, self._detect_s)
+
+    def _speed_for_hold(self, out: FollowOutput) -> float:
+        """Cap a translation so that, held for `hold_s`, it closes the range error and no
+        more, on top of the target's own speed. At 4 Hz this changes nothing; behind a
+        detector that blocks for seconds it stops the vehicle flying through the stand-off."""
+        hold = self.hold_s
+        if hold <= 0.5:
+            return out.speed
+        track = self.tracker.track
+        target_speed = math.hypot(*track.velocity) if track is not None else 0.0
+        return min(out.speed, abs(out.range_error) / hold + target_speed)
 
     def _climb_for(self, z: Optional[float]) -> float:
         if z is None or self.params.follow_altitude <= 0:
@@ -576,8 +689,11 @@ class FollowExecutor:
         return max(-5.0, min(5.0, 0.6 * (self.params.follow_altitude - z)))
 
     def _yaw_rate(self, bearing_error: float) -> float:
+        """Turn toward the bearing, no faster than closes it within the hold: a yaw rate held
+        for `hold_s` must not turn past the target (held 3.3 s at full rate, it spins)."""
         limit = self.vc.max_yaw_rate_radps
-        return max(-limit, min(limit, 2.0 * bearing_error))
+        rate = min(2.0 * abs(bearing_error), abs(bearing_error) / max(self.hold_s, 1e-3), limit)
+        return math.copysign(rate, bearing_error)
 
     # Orbit guidance gain: how hard a radial error pulls the commanded course off the
     # tangent. 1.0 means a full-radius error asks for a 45-degree intercept.
@@ -639,6 +755,6 @@ class FollowExecutor:
             self.backend.drive(0.0, self._yaw_rate(out.yaw_error), climb)
             return
         if out.motion == "retreat":
-            self.backend.drive(-out.speed, self._yaw_rate(out.bearing_error), climb)
+            self.backend.drive(-self._speed_for_hold(out), self._yaw_rate(out.bearing_error), climb)
             return
-        self.backend.drive(out.speed, self._yaw_rate(out.bearing_error), climb)
+        self.backend.drive(self._speed_for_hold(out), self._yaw_rate(out.bearing_error), climb)
