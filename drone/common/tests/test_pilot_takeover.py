@@ -312,3 +312,19 @@ def test_a_mission_ends_when_the_pilot_takes_over_without_replanning(monkeypatch
     assert result.summary == "The pilot took control"
     assert "throttle stick" in result.failure_reason
     assert replans == [] and backend.gotos == 1
+
+
+def test_a_stick_coybot_moves_itself_is_not_the_pilot():
+    w = po.PilotWatch()
+    rest = {1: 1500, 2: 1500, 3: 1100, 4: 1500}
+    assert w.on_rc(rest, 0.0) is None
+    w.own(4, until=5.0)                                # coybot turns by the rudder
+    for t in (1.0, 1.1, 1.2):
+        assert w.on_rc({**rest, 4: 1800}, t) is None
+    for t in (2.0, 2.1):                               # but the pilot's pitch still counts
+        why = w.on_rc({**rest, 4: 1800, 2: 1800}, t)
+    assert why and "pitch" in why
+    w2 = po.PilotWatch()
+    w2.on_rc(rest, 0.0)
+    w2.own(4, until=1.0)
+    assert w2.on_rc({**rest, 4: 1800}, 6.0) is None and "yaw" in (w2.on_rc({**rest, 4: 1800}, 6.1) or "")

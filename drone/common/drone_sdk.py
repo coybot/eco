@@ -1314,6 +1314,23 @@ def set_velocity(vx, vy, vz):
     ))
 
 
+def _rc_override(chan, pwm, hold_s=1.0):
+    """ArduPilot: move one RC channel as a ground station's joystick does (pwm in
+    us), or hand it back to the transmitter (pwm None). The other channels are
+    left alone. The FC drops an override after RC_OVERRIDE_TIME (default 3 s)
+    unless it is sent again. coybot's own pilot watch is told, so the moved
+    stick is not taken for the pilot."""
+    chan = int(chan)
+    vals = [65535] * 8 + [0] * 10          # "ignore": 65535 on 1-8, 0 on 9-18
+    if pwm is None:
+        vals[chan - 1] = 0 if chan <= 8 else 65534      # "release"
+    else:
+        vals[chan - 1] = int(round(_clamp(pwm, 1000, 2000, "rc override")))
+    _pilot_watch.own(chan, time.time() + hold_s)
+    _mav_send(lambda m: m.mav.rc_channels_override_send(m.target_system, m.target_component, *vals))
+    return True
+
+
 def reverse(speed_mps=0.5):
     """ArduRover: drive straight backwards at speed_mps (held ~3 s; send again to
     keep going). A plain backward velocity makes ArduRover turn round and drive

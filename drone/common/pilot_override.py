@@ -39,6 +39,7 @@ class PilotWatch:
         self.confirm = confirm
         self._requested: Dict[str, float] = {}
         self._mode: Optional[str] = None
+        self._own: Dict[int, float] = {}     # channel -> until: coybot is moving it
         self.rebaseline()
 
     def rebaseline(self):
@@ -50,10 +51,19 @@ class PilotWatch:
         """coybot is asking the FC for `mode`."""
         self._requested[mode] = now
 
+    def own(self, channel: int, until: float):
+        """coybot itself is moving `channel` (an RC override) until `until`: the
+        FC reports the override as that stick's position, which is not the pilot.
+        The other sticks and the mode switch are still watched."""
+        self._own[channel] = until
+
     def on_rc(self, channels: Dict[int, int], now: float) -> Optional[str]:
         """channels: {channel number: pulse width in us}. Returns why the pilot
         has taken over, or None."""
         vals = [channels.get(n) for n in self.sticks]
+        if self._baseline is not None:
+            vals = [b if self._own.get(n, -1.0) >= now else v
+                    for n, v, b in zip(self.sticks, vals, self._baseline)]
         if any(v is None or not VALID_US[0] <= v <= VALID_US[1] for v in vals):
             self._streak = 0
             return None

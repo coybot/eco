@@ -476,3 +476,65 @@ def test_ardupilot_vtol_goto_flies_wingborne_points_wingborne(monkeypatch):
     hovering[0] = False
     assert vtol_sdk.goto(37.0, -122.0, 50.0)
     assert params['Q_GUIDED_MODE'] == 0.0 and len(sets) == 2
+
+
+class _FakeQuadPlane:
+    """Yaws at Q_YAW_RATE_MAX (90 deg/s) times the rudder stick, when it obeys."""
+
+    def __init__(self, yaw=0.0, obeys=True, reversed_=False):
+        self.yaw, self.obeys, self.rev = yaw, obeys, reversed_
+        self.t, self.stick, self.overrides = 0.0, 0.0, []
+
+    def override(self, ch, pwm, hold_s=1.0):
+        self.overrides.append((ch, pwm))
+        self.stick = 0.0 if pwm is None else (pwm - 1500.0) / 400.0 * (-1 if self.rev else 1)
+        return True
+
+    def sleep(self, dt):
+        self.t += dt
+        if self.obeys:
+            self.yaw = (self.yaw + 90.0 * self.stick * dt) % 360.0
+
+
+def _patch_quadplane(monkeypatch, fake, params):
+    import vtol_sdk
+    from types import SimpleNamespace
+    monkeypatch.setattr(vtol_sdk, '_RUDDER', None)
+    monkeypatch.setattr(vtol_sdk, '_is_px4', lambda: False)
+    monkeypatch.setattr(vtol_sdk, '_get_param', lambda n, timeout=2.0: params.get(n))
+    monkeypatch.setattr(vtol_sdk, 'get_attitude', lambda: (0.1, 0.1, fake.yaw))
+    monkeypatch.setattr(vtol_sdk, 'time', SimpleNamespace(time=lambda: fake.t, sleep=fake.sleep))
+    monkeypatch.setattr(vtol_sdk._sdk, '_fresh_position', lambda timeout=2.0: (37.0, -122.0, 30.0))
+    monkeypatch.setattr(vtol_sdk._sdk, '_send_position_target', lambda *a, **k: None)
+    monkeypatch.setattr(vtol_sdk._sdk, '_rc_override', fake.override)
+    return vtol_sdk
+
+
+ARDUPLANE_RC = {'STICK_MIXING': 1, 'RC_OPTIONS': 0, 'RCMAP_YAW': 4, 'RC4_TRIM': 1500,
+                'RC4_MIN': 1100, 'RC4_MAX': 1900, 'RC4_DZ': 20, 'RC4_REVERSED': 0}
+
+
+def test_arduplane_hovering_turns_by_the_rudder_stick(monkeypatch):
+    """ArduPlane ignores a heading in a GUIDED hover target; it yaws only by the
+    rudder stick. turn_to moves that stick, closed on the heading, then lets go."""
+    fake = _FakeQuadPlane(yaw=10.0)
+    vtol = _patch_quadplane(monkeypatch, fake, ARDUPLANE_RC)
+    assert vtol.turn_to(260.0)                         # 110 deg to the left
+    assert abs((fake.yaw - 260.0 + 180) % 360 - 180) <= 5.0
+    assert fake.overrides[0][0] == 4 and fake.overrides[0][1] < 1500     # left rudder
+    assert fake.overrides[-1] == (4, None)                               # handed back
+
+
+def test_arduplane_reversed_rudder_still_turns_the_right_way(monkeypatch):
+    fake = _FakeQuadPlane(yaw=0.0, reversed_=True)
+    vtol = _patch_quadplane(monkeypatch, fake, {**ARDUPLANE_RC, 'RC4_REVERSED': 1})
+    assert vtol.turn_to(90.0) and abs(fake.yaw - 90.0) <= 5.0
+
+
+def test_arduplane_turn_gives_up_when_it_cannot(monkeypatch):
+    fake = _FakeQuadPlane(yaw=0.0, obeys=False)        # override ignored (wrong GCS id)
+    vtol = _patch_quadplane(monkeypatch, fake, ARDUPLANE_RC)
+    assert vtol.turn_to(90.0) is False and fake.overrides[-1] == (4, None) and fake.t < 5.0
+    fake2 = _FakeQuadPlane()
+    vtol = _patch_quadplane(monkeypatch, fake2, {**ARDUPLANE_RC, 'STICK_MIXING': 0})
+    assert vtol.turn_to(90.0) is False and fake2.overrides == []

@@ -289,6 +289,79 @@ def goto(lat, lon, alt, max_alt=MAX_ALTITUDE, hover=None, yaw_deg=None):
     return True
 
 
+_RUDDER = None     # ArduPlane: (channel, trim, min, max, deadzone, reversed), or a reason it cannot
+
+
+def _rudder():
+    """The rudder (yaw) stick as ArduPlane maps it, read once: None plus a reason
+    when coybot cannot turn the aircraft with it."""
+    global _RUDDER
+    if _RUDDER is not None:
+        return _RUDDER
+    if not (_get_param('STICK_MIXING') or 0):
+        return None, "STICK_MIXING is 0: ArduPlane ignores the rudder stick in GUIDED"
+    if int(_get_param('RC_OPTIONS') or 0) & 2:
+        return None, "RC_OPTIONS ignores MAVLink RC overrides"
+    ch = int(_get_param('RCMAP_YAW') or 4)
+    g = lambda k, d: _get_param(f'RC{ch}_{k}') or d
+    _RUDDER = ((ch, g('TRIM', 1500), g('MIN', 1100), g('MAX', 1900), g('DZ', 0),
+                bool(_get_param(f'RC{ch}_REVERSED') or 0)), "")
+    return _RUDDER
+
+
+def turn_to(heading_deg, tol_deg=5.0, timeout_s=12.0):
+    """Turn on the spot to a compass heading while hovering, and hold position.
+
+    PX4 takes the heading with the position target. ArduPlane hovering in GUIDED
+    has no heading input from a ground station: its VTOL controller yaws only by
+    the pilot's rudder stick (with STICK_MIXING on) and weathervaning, so a
+    heading in the position target is ignored. coybot moves the rudder stick by
+    an RC override, closed on the measured heading, then hands it back.
+    Returns True once within tol_deg; False if it cannot or did not turn."""
+    pos = _sdk._fresh_position(timeout=2.0)
+    if pos is None:
+        return False
+    if _is_px4():
+        _sdk._send_position_target(pos[0], pos[1], max(pos[2], MIN_ALTITUDE), heading_deg)
+        return True
+    rud, why = _rudder()
+    if rud is None:
+        _log(f"turn_to: cannot turn the aircraft on the spot ({why})")
+        return False
+    ch, trim, lo, hi, dz, rev = rud
+    _sdk._send_position_target(pos[0], pos[1], max(pos[2], MIN_ALTITUDE))   # hold here
+    t0 = time.time()
+    first = None
+    ok = False
+    try:
+        while time.time() - t0 < timeout_s:
+            att = get_attitude()
+            if att == (0, 0, 0):
+                continue
+            yaw = att[2] % 360.0
+            first = yaw if first is None else first
+            err = (heading_deg - yaw + 180.0) % 360.0 - 180.0
+            if abs(err) <= tol_deg:
+                ok = True
+                break
+            if time.time() - t0 > 3.0 and abs((yaw - first + 180.0) % 360.0 - 180.0) < 3.0:
+                _log("turn_to: the rudder override had no effect (check MAV_GCS_SYSID / "
+                     "SYSID_MYGCS matches coybot's MAVLink id 255)")
+                break
+            # Stick: proportional, at least clear of the deadzone; right rudder yaws right.
+            frac = max(-1.0, min(1.0, err / 60.0))
+            frac = math.copysign(max(abs(frac), 0.15), frac)
+            if rev:
+                frac = -frac
+            span = (hi - trim) if frac > 0 else (trim - lo)
+            pwm = trim + math.copysign(dz, frac) + frac * max(0.0, span - dz)
+            _sdk._rc_override(ch, pwm, hold_s=1.0)
+            time.sleep(0.1)
+    finally:
+        _sdk._rc_override(ch, None, hold_s=1.0)            # hand the stick back
+    return ok
+
+
 def orbit(lat, lon, radius_m=DEFAULT_LOITER_RADIUS, alt_m=None, clockwise=True):
     """Circle a point wingborne (transitions first if hovering and high enough)."""
     if not transition(True):

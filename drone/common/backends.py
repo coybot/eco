@@ -465,6 +465,13 @@ class HardwareBackend:
             return False
         if self._is_fixedwing():
             if heading_deg is not None and self._vehicle_class == "vtol" and self._vtol_hovering():
+                # Turn on the spot (the avoider's "face" sends where it already is):
+                # vtol_sdk.turn_to closes the loop on the heading, which ArduPlane
+                # needs (it ignores a heading in a GUIDED hover target).
+                pose = self.get_pose()
+                if (pose is not None and hasattr(self._plane, "turn_to")
+                        and math.hypot(east_m - pose[0], north_m - pose[1]) < 1.5):
+                    return bool(self._plane.turn_to(heading_deg))
                 return self._plane.goto(ll[0], ll[1], up_m, max_alt=self._plane.MAX_ALTITUDE,
                                         yaw_deg=heading_deg) is not False
             return self._plane.goto(ll[0], ll[1], up_m, max_alt=self._plane.MAX_ALTITUDE) is not False
