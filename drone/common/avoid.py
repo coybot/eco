@@ -251,9 +251,10 @@ class RangeSensor(Protocol):
     def scan(self, pose_enu: Tuple[float, float, float], az_deg: Sequence[float],
              el_deg: Sequence[float], max_range: float) -> Optional[np.ndarray]:
         """Ranges (len(el), len(az)) in metres from local ENU `pose_enu` (east,
-        north, up[, compass heading in radians]); az counter-
-        clockwise from east, el up +; -1 or NaN where nothing is within max_range.
-        None when the sensor has nothing (it then counts as unhealthy)."""
+        north, up[, compass heading in radians]). Each value: a range = a hit;
+        inf (or -1) = looked that way and nothing within max_range; NaN = did not
+        look that way (outside the field of view, a dropped return). az counter-
+        clockwise from east, el up +. None when the sensor has nothing (it then counts as unhealthy)."""
 
 
 def scan_points(pose_enu, az_deg, el_deg, ranges) -> np.ndarray:
@@ -262,6 +263,7 @@ def scan_points(pose_enu, az_deg, el_deg, ranges) -> np.ndarray:
     az = np.radians(np.asarray(az_deg, dtype=np.float64))[None, :]
     el = np.radians(np.asarray(el_deg, dtype=np.float64))[:, None]
     ok = np.isfinite(r) & (r > 0)
+    r = np.where(ok, r, 0.0)
     dx = np.cos(el) * np.cos(az)
     dy = np.cos(el) * np.sin(az)
     dz = np.sin(el) * np.ones_like(az)
@@ -285,16 +287,26 @@ def roof_bounds(pose_enu, az_deg, el_deg, ranges, cap_m: float = math.inf) -> np
     for i in range(len(el) - 1):
         lo, hi = r[i], r[i + 1]
         ok = np.isfinite(lo) & (lo > 0)
-        over = ~(np.isfinite(hi) & (hi > 0)) | (hi > lo * 1.5 + 2.0)
-        sel = ok & over
+        # Ranges: a value = a hit; inf or negative = looked, nothing there;
+        # NaN = not looked at (outside the sensor's view, or a dropped return).
+        looked_clear = np.isinf(hi) | (hi < 0)
+        over = looked_clear | (np.isfinite(hi) & (hi > lo * 1.5 + 2.0))
+        unseen = np.isnan(hi)
+        sel = ok & (over | unseen)
         if not sel.any():
             continue
         e0 = math.radians(el[i])
         horiz = lo[sel] * math.cos(e0)
         z_hit = o[2] + horiz * math.tan(e0)
         z = np.minimum(o[2] + horiz * math.tan(math.radians(el[i + 1])), z_hit + cap_m)
+        # Nothing looked above this hit: its top is unknown, so never assume it
+        # can be flown over (a radar's +15 deg edge once passed for a roof).
+        z = np.where(unseen[sel], UNKNOWN_TOP_M, z)
         out.append(np.stack([o[0] + horiz * np.cos(az[sel]), o[1] + horiz * np.sin(az[sel]), z], -1))
     return np.concatenate(out) if out else np.zeros((0, 3))
+
+
+UNKNOWN_TOP_M = 10_000.0     # height given to an obstacle whose top was not seen
 
 
 class ObstacleMap:
@@ -576,8 +588,10 @@ class AvoidNav:
         self.sleep = sleep
         self.map: Optional[ObstacleMap] = None
         self.stats = AvoidStats()
-        self._last_pose = None
-        self._last_t = None
+        self._hist: list = []
+        self._crumbs: list = []
+        self._backing = False
+        self._prog = None
         self._cmd = None
         self._carrot = None
 
@@ -606,14 +620,34 @@ class AvoidNav:
         self.map.prune(now)
         return True
 
-    def _velocity(self, pose):
+    def _stuck(self, p, window_s: float = 4.0, moved_m: float = 1.0) -> bool:
         now = self.clock()
-        v = None
-        if self._last_pose is not None and now > self._last_t:
-            dt = now - self._last_t
-            v = (np.asarray(pose[:3]) - np.asarray(self._last_pose[:3])) / dt
-        self._last_pose, self._last_t = pose, now
-        return v
+        if self._prog is None or np.linalg.norm(p[:2] - self._prog[1][:2]) >= moved_m:
+            self._prog = (now, np.asarray(p, float).copy())
+            return False
+        if now - self._prog[0] > window_s:
+            self._prog = (now, np.asarray(p, float).copy())
+            return True
+        return False
+
+    def _crumb(self, p) -> None:
+        """Remember a place it was clear of everything (1 m apart, the last 60)."""
+        if not self._crumbs or np.linalg.norm(self._crumbs[-1][:2] - p[:2]) >= 1.0:
+            self._crumbs.append(np.asarray(p, float).copy())
+            del self._crumbs[:-60]
+
+    def _velocity(self, pose, window_s: float = 1.0):
+        """Velocity over about the last second of poses. Two poses a tick apart
+        gave 7 m/s for a copter flying 4 (positions arrive in bursts), and
+        braking on that slowed every leg."""
+        now = self.clock()
+        self._hist.append((now, np.asarray(pose[:3], float)))
+        while len(self._hist) > 2 and now - self._hist[1][0] >= window_s:
+            self._hist.pop(0)
+        t0, p0 = self._hist[0]
+        if now - t0 < 0.2:
+            return None
+        return (self._hist[-1][1] - p0) / (now - t0)
 
     def _send(self, n, e, u, why, prof: Optional[AvoidProfile] = None):
         """Send a target only when it has really moved (or what we are doing
@@ -631,7 +665,7 @@ class AvoidNav:
             if (hdg is not None and self.view_half is not None and why not in ("face", "back_off")
                     and (prof is None or prof.can_stop) and len(self._pose) > 3):
                 yaw = math.degrees(float(self._pose[3]))          # compass, as poses carry it
-                if abs((hdg - yaw + 180.0) % 360.0 - 180.0) > max(10.0, self.view_half - 10.0):
+                if abs((hdg - yaw + 180.0) % 360.0 - 180.0) > max(10.0, self.view_half):
                     # Look before moving: turn on the spot toward where it is going.
                     here = (float(self._pose[1]), float(self._pose[0]), float(self._pose[2]))
                     if (self._cmd is not None and self._cmd[3] == "face"
@@ -677,24 +711,43 @@ class AvoidNav:
         obs = self.map.points(band_lo, band_hi)
         obs_xy = obs[:, :2]
 
-        # 0. too close: something already inside 60 % of the clearance (it slid
-        # sideways, overshot a stop, or the wall was out of view): move straight
-        # away from it first. Backing into where it came from is the safe way out.
+        # 0. far too close: something inside 35 % of the clearance (it overshot a
+        # stop, slid sideways, or the wall was out of view). Back off, and keep at
+        # it until 60 % (a single threshold made it bob in and out of a tight gap).
         if prof.can_stop and len(obs_xy):
             rel = p[:2] - obs_xy
             d = np.linalg.norm(rel, axis=1)
-            near = d < 0.6 * prof.clearance_m
+            limit = 0.6 * prof.clearance_m
+            near = d < limit
+            # Stuck: no metre of progress in 4 s (a detour whose next point is
+            # where it already is, pressed into a tight gap): treat it the same.
+            stuck = self._stuck(p) and d.min() < prof.clearance_m
+            if stuck:
+                near = d < prof.clearance_m
+            self._backing = bool(near.any())
+            if not near.any() and (d.min() >= prof.clearance_m):
+                self._crumb(p)
             if near.any():
-                w = 1.0 / np.maximum(d[near], 0.1)
-                away = (rel[near] * w[:, None]).sum(axis=0)
-                n = float(np.linalg.norm(away))
-                if n > 1e-6:
-                    step = prof.clearance_m - float(d[near].min()) + 0.5
-                    q = p[:2] + away / n * step
+                # Normally a short step straight away from what is near. But if a
+                # wall lies between it and the last place it was clear, it has
+                # overshot through that wall, and "away from the nearest wall"
+                # would push it deeper in: then it goes back to that place.
+                q = None
+                # (voxel centres sit up to res/sqrt(2) off the wall face)
+                if self._crumbs and not segment_clear(obs_xy, self._crumbs[-1], p, 0.75 * prof.res_m):
+                    q = self._crumbs[-1][:2]
+                if q is None:
+                    w = 1.0 / np.maximum(d[near], 0.1)
+                    away = (rel[near] * w[:, None]).sum(axis=0)
+                    n = float(np.linalg.norm(away))
+                    q = p[:2] + away / n * (prof.clearance_m - float(d[near].min()) + 0.5) if n > 1e-6 else None
+                if q is not None:
                     self.stats.backoffs += 1
                     self._carrot = None
                     self._send(q[1], q[0], float(p[2]) if prof.can_climb else want_alt, "back_off", prof)
                     return "back_off"
+        elif prof.can_stop:
+            self._crumb(p)
 
         # 4. brake: something in the vehicle's path, inside its stopping distance.
         # The path is a corridor of half the clearance either side of the
@@ -702,7 +755,7 @@ class AvoidNav:
         if prof.can_stop and v is not None and self.brake_fn is not None:
             sp = float(np.linalg.norm(v[:2]))
             if sp > 0.3 and len(obs_xy):
-                stop = sp * sp / (2.0 * prof.decel_mss) + prof.clearance_m * 0.5
+                stop = sp * REACTION_S + sp * sp / (2.0 * prof.decel_mss) + prof.clearance_m * 0.5
                 u = v[:2] / sp
                 rel = obs_xy - p[:2]
                 along = rel @ u
@@ -714,6 +767,7 @@ class AvoidNav:
                     self.stats.brakes += 1
                     self.brake_fn()
                     self._cmd = None
+                    self._hist = []          # the speed before the stop no longer applies
                     return "brake"
 
         # 2. straight line clear at this height

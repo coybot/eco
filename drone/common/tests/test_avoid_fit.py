@@ -225,3 +225,31 @@ def test_copter_too_close_to_a_wall_backs_off_first():
     assert sim.cmd[0] < 4.0                                    # away from the wall (west)
     ok = nav.goto(30.0, 4.0, 10.0, tol_m=1.5, timeout_s=200)
     assert ok and not sim.hit and nav.stats.backoffs >= 1
+
+
+def test_a_wall_whose_top_was_not_looked_at_is_not_low():
+    """Rays: el 0 hits at 50 m; el 15 (the sensor's top edge) hits too; el 30 not
+    looked at. The wall may be any height: it must not come out as climbable."""
+    el, az = [0.0, 15.0, 30.0], [0.0]
+    looked_over = np.array([[50.0], [51.8], [np.inf]])     # el 30 looked: passes over
+    unseen = np.array([[50.0], [51.8], [np.nan]])          # el 30 outside the view
+    a = avoid.roof_bounds((0, 0, 100), az, el, looked_over, cap_m=25)
+    b = avoid.roof_bounds((0, 0, 100), az, el, unseen, cap_m=25)
+    assert a[:, 2].max() < 140                              # bounded by the ray that passed over
+    assert b[:, 2].max() >= avoid.UNKNOWN_TOP_M
+
+
+def test_copter_that_overshot_into_a_wall_goes_back_the_way_it_came():
+    """Inside a wall, the nearest seen face is behind it; stepping away from that
+    face goes deeper. It must return to the last clear place instead."""
+    wall = [Box(10, -10, 14, 10, 60)]
+    sim = FacingSim("copter", (0.0, 0, 10), 2.0, wall)
+    plan = avoid.plan_for_host(host("copter", [D435]))
+    nav = avoid.AvoidNav(FovSensor(wall, sim, 87, 58, 10.0), sim.pose, sim.send, lambda: plan.profile,
+                         brake_fn=sim.brake, max_alt_m=20.0, log=lambda s: None, clock=sim.clock,
+                         sleep=sim.sleep, face_travel=True, view_half_deg=plan.view_half_deg)
+    sim.yaw_enu = 0.0
+    nav.step((40.0, 0.0, 10.0), plan.profile)          # sees the face at x=10, remembers x=0 as clear
+    sim.p = np.array([10.8, 0.0, 10.0])                 # overshoot: 0.8 m inside the wall
+    assert nav.step((40.0, 0.0, 10.0), plan.profile) == "back_off"
+    assert sim.cmd[0] < 10.0                             # back out the way it came, not deeper
