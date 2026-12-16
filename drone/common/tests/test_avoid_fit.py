@@ -253,3 +253,52 @@ def test_copter_that_overshot_into_a_wall_goes_back_the_way_it_came():
     sim.p = np.array([10.8, 0.0, 10.0])                 # overshoot: 0.8 m inside the wall
     assert nav.step((40.0, 0.0, 10.0), plan.profile) == "back_off"
     assert sim.cmd[0] < 10.0                             # back out the way it came, not deeper
+
+
+def test_plane_plans_with_the_turn_it_is_seen_to_fly():
+    """The bank limit said 23 m; the autopilot really turned about 57 m. Circling
+    while its point lies behind it, the plane learns the wider turn."""
+    plan = avoid.plan_for_host(host("plane", [RADAR], cruise_speed_mps=20.0, bank_limit_deg=65.0))
+    prof = plan.profile
+    assert prof.turn_radius_m < 25.0 and prof.turn_speed_mps == 20.0
+    t = [0.0]
+    nav = avoid.AvoidNav(None, lambda: None, lambda *a: True, lambda: prof, log=lambda s: None,
+                         clock=lambda: t[0])
+    R, v = 57.0, 20.0
+    nav._cmd = (-500.0, 0.0, 60.0, "route")           # a point far behind (south)
+    r = prof.turn_radius_m
+    for k in range(40):
+        a = math.pi / 2 + (v / R) * t[0]               # flying north, turning left
+        p = (R * math.cos(a - math.pi / 2), R * math.sin(a - math.pi / 2) + 100.0, 60.0)
+        if math.cos(a) < 0.5 and math.sin(a) > -0.5:   # only while the point is off its nose
+            r = nav._turn_radius(p, prof, (v * math.cos(a), v * math.sin(a), 0.0))
+        t[0] += 0.5
+    assert nav.stats.turn_radius_m == pytest.approx(R, rel=0.05)
+    assert r == pytest.approx(R, rel=0.05)
+
+
+def test_plane_flying_faster_than_cruise_plans_a_wider_turn():
+    plan = avoid.plan_for_host(host("plane", [RADAR], cruise_speed_mps=20.0, bank_limit_deg=45.0))
+    nav = avoid.AvoidNav(None, lambda: None, lambda *a: True, lambda: plan.profile, log=lambda s: None)
+    r = nav._turn_radius((0, 0, 60), plan.profile, (0.0, 30.0, 0.0))
+    assert r == pytest.approx(plan.profile.turn_radius_m * (30.0 / 20.0) ** 2)
+
+
+def test_vehicle_that_never_turns_on_command_still_gets_there():
+    """An ArduPilot VTOL hovering in GUIDED ignores the heading: asked to turn and
+    look, it sat still for 42 min. It now gives up asking and moves on."""
+    wall = [Box(30, 20, 34, 40, 60)]                     # off to the side, not in the way
+    sim = FacingSim("copter", (0, 0, 10), 0.0, wall)
+    plan = avoid.plan_for_host(host("copter", [D435]))
+    sim.speed = plan.speed_cap_mps
+    sim.send = lambda n, e, u, heading_deg=None: Sim.send(sim, n, e, u)   # heading ignored
+    sim.yaw_enu = math.pi                                # facing away from the goal
+    logs = []
+    nav = avoid.AvoidNav(FovSensor(wall, sim, 87, 58, 10.0), sim.pose, sim.send,
+                         lambda: plan.profile, brake_fn=sim.brake, max_alt_m=20.0, log=logs.append,
+                         clock=sim.clock, sleep=sim.sleep, face_travel=True,
+                         view_half_deg=plan.view_half_deg)
+    ok = nav.goto(0, 45, 10, tol_m=1.5, timeout_s=120)
+    assert ok and not sim.hit
+    assert nav.turns_on_command is False
+    assert any("did not turn on command" in s for s in logs)

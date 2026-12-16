@@ -129,3 +129,18 @@ def test_rover_frame_and_braking():
     plan = avoid.plan_for_host(p, "rover")
     assert plan.profile.decel_mss == pytest.approx(0.8)          # min(default 0.8, 0.7 x 1.2)
     assert plan.speed_cap_mps == pytest.approx(min(3.0, avoid.stop_speed(12.0, 1.5, 0.8)))
+
+
+def test_path_following_tuning_widens_the_planned_turn():
+    # ArduPlane at 22 m/s and 65 deg bank: 23 m by the bank limit alone, but L1
+    # (period 15, damping 0.75) asks for no sharper than about 39 m.
+    base = {"AIRSPEED_CRUISE": 22.0, "ROLL_LIMIT_DEG": 65.0}
+    bank_only = hp.detect("plane", "ardupilot", params(base), **NONE).turn_radius_m
+    p = hp.detect("plane", "ardupilot", params({**base, "NAVL1_PERIOD": 15.0, "NAVL1_DAMPING": 0.75}),
+                  **NONE)
+    assert bank_only == pytest.approx(22.0 ** 2 / (9.81 * math.tan(math.radians(65.0))), rel=1e-3)
+    assert p.turn_radius_m == pytest.approx(0.75 * 15.0 * 22.0 / (2 * math.pi), rel=1e-3)
+    assert p.nav_period_s.source == "detected: parameter NAVL1_PERIOD"
+    px4 = hp.detect("plane", "px4", params({"FW_AIRSPD_TRIM": 15.0, "FW_R_LIM": 50.0,
+                                             "NPFG_PERIOD": 30.0, "NPFG_DAMPING": 0.7}), **NONE)
+    assert px4.turn_radius_m == pytest.approx(0.7 * 30.0 * 15.0 / (2 * math.pi), rel=1e-3)

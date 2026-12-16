@@ -59,6 +59,7 @@ class AvoidProfile:
     detour_ratio: float     # climb instead when the detour is this much longer
     band_m: float           # obstacles within +-band of the flying height block the way
     turn_radius_m: float = 0.0  # fixed-wing: smallest turn it flies (0 = turns on the spot)
+    turn_speed_mps: float = 0.0  # the speed turn_radius_m holds at (0: unknown, no scaling)
     az_deg: Tuple[float, ...] = tuple(range(0, 360, 10))
     el_deg: Tuple[float, ...] = (-30.0, -10.0, 0.0, 10.0, 30.0, 60.0)
 
@@ -127,6 +128,7 @@ class AvoidPlan:
 
 REACTION_S = 1.0      # a control tick + the autopilot taking a new target + its own ramp
 LOOMING_SPEED_MPS = 3.0   # with only a camera
+FACE_GIVE_UP_S = 8.0      # asked to turn on the spot and no turn by then: it does not
 
 
 def _covered_bins(sensors, step=10):
@@ -200,7 +202,8 @@ def plan_for_host(host, vehicle_class: Optional[str] = None, hovering: bool = Fa
         r = host.turn_radius_m or base.turn_radius_m
         g = host.climb_gradient
         g = base.climb_gradient if g is None else min(0.25, max(0.03, 0.8 * g))
-        prof = replace(prof, turn_radius_m=float(r), climb_gradient=float(g))
+        prof = replace(prof, turn_radius_m=float(r), climb_gradient=float(g),
+                       turn_speed_mps=float(host.cruise_speed_mps.value or 0.0))
         need = r + base.clearance_m
         if level:
             prof = replace(prof, max_range_m=min(base.max_range_m, seen_any),
@@ -547,6 +550,7 @@ class AvoidStats:
     turns_to_look: int = 0
     backoffs: int = 0
     max_alt_m: float = 0.0
+    turn_radius_m: float = 0.0      # fixed-wing: the turn it was seen to fly (0: not yet)
 
 
 class AvoidNav:
@@ -576,6 +580,10 @@ class AvoidNav:
         self.view_half = view_half_deg
         self._face_hdg = None
         self._speed = 0.0
+        self._turn_obs: list = []      # fixed-wing: radii seen while turning hard
+        self._face_since = None        # (time, yaw) when it was last asked to turn on the spot
+        self.turns_on_command = True   # learnt False when asked to turn and it does not
+        self._last_hdg = None          # (time, heading) of the last wingborne tick
         self.known = np.zeros((0, 3)) if known_obstacles is None else np.asarray(known_obstacles, float)
         self._pose = None
         self.sensor = sensor
@@ -664,7 +672,8 @@ class AvoidNav:
             de, dn = float(e) - float(self._pose[0]), float(n) - float(self._pose[1])
             hdg = math.degrees(math.atan2(de, dn)) % 360.0 if math.hypot(de, dn) > 1.0 else None
             if (hdg is not None and self.view_half is not None and why not in ("face", "back_off")
-                    and (prof is None or prof.can_stop) and len(self._pose) > 3):
+                    and (prof is None or prof.can_stop) and len(self._pose) > 3
+                    and self.turns_on_command):
                 yaw = math.degrees(float(self._pose[3]))          # compass, as poses carry it
                 err = (hdg - yaw + 180.0) % 360.0 - 180.0
                 moving = self._speed > 1.0
@@ -689,8 +698,21 @@ class AvoidNav:
                     if (self._cmd is not None and self._cmd[3] == "face"
                             and math.dist(here, self._cmd[:3]) < 0.5 and self._face_hdg is not None
                             and abs((hdg - self._face_hdg + 180.0) % 360.0 - 180.0) < 5.0):
+                        t0, yaw0 = self._face_since
+                        turned = abs((yaw - yaw0 + 180.0) % 360.0 - 180.0)
+                        if self.clock() - t0 < FACE_GIVE_UP_S or turned >= 10.0:
+                            return
+                        # Asked to turn and it did not (an ArduPilot VTOL hovering in
+                        # GUIDED ignores the heading): stop asking, and move on at the
+                        # speed its sensors allow. Waiting held it still for 42 min.
+                        self.turns_on_command = False
+                        self.log(f"AVOID: the vehicle did not turn on command in {FACE_GIVE_UP_S:.0f} s; "
+                                 "moving without turning to look first")
+                        self.send_fn(n, e, u, hdg)
+                        self._cmd = cmd
                         return
                     self._face_hdg = hdg
+                    self._face_since = (self.clock(), yaw)
                     self.stats.turns_to_look += 1
                     self.log(f"AVOID face: turning to {hdg:.0f} deg before moving")
                     self.send_fn(float(self._pose[1]), float(self._pose[0]), float(self._pose[2]), hdg)
@@ -846,6 +868,34 @@ class AvoidNav:
         self._send(c[1], c[0], fly_alt if prof.can_climb else want_alt, "route", prof)
         return "route"
 
+    def _turn_radius(self, p, prof: AvoidProfile, v) -> float:
+        """The turn a fixed-wing really flies. The bank limit alone said 23 m for an
+        ArduPlane that flew 22-24 m/s; its path-following controller turned about
+        57 m and it flew into a tower it had seen. So: the planned radius scaled to
+        the speed it is really flying, or the radius it was seen to turn at while
+        turning hard, whichever is wider."""
+        r = prof.turn_radius_m
+        if v is None:
+            return r
+        sp = float(np.hypot(v[0], v[1]))
+        if prof.turn_speed_mps > 0 and sp > prof.turn_speed_mps:
+            r *= (sp / prof.turn_speed_mps) ** 2
+        now = self.clock()
+        if sp > 3.0:
+            hdg = math.atan2(v[1], v[0])
+            last, self._last_hdg = self._last_hdg, (now, hdg)
+            if last is not None and self._cmd is not None and 0.1 < now - last[0] < 3.0:
+                w = abs((hdg - last[1] + math.pi) % (2 * math.pi) - math.pi) / (now - last[0])
+                want = math.atan2(self._cmd[0] - p[1], self._cmd[1] - p[0])
+                err = abs((want - hdg + math.pi) % (2 * math.pi) - math.pi)
+                if err > math.radians(45.0) and w > 0.02:      # it should be turning its hardest
+                    self._turn_obs = (self._turn_obs + [sp / w])[-20:]
+        if len(self._turn_obs) >= 5:
+            seen = float(np.median(self._turn_obs))
+            self.stats.turn_radius_m = round(seen, 1)
+            r = max(r, seen)
+        return r
+
     def _step_wing(self, p, tgt, prof: AvoidProfile, v) -> str:
         """A fixed-wing tick. It cannot stop or turn on the spot, so:
         cruise at a height that clears everything seen near the way to the target
@@ -853,6 +903,9 @@ class AvoidNav:
         over in the distance before it gets there (climb_gradient); fly straight
         if nothing blocks, else round what does along an A* route, climbing all
         the while; with no route, turn to the most open heading and climb."""
+        r = self._turn_radius(p, prof, v)
+        if r > prof.turn_radius_m:
+            prof = replace(prof, turn_radius_m=r)
         cur = float(p[2])
         want = float(tgt[2])
         allobs = self.map.points()

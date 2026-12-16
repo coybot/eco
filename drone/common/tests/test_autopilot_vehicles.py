@@ -449,3 +449,30 @@ def test_ardupilot_plane_landing_mission_keeps_item_zero_for_home(monkeypatch):
     assert approach['x'] < land['x'] and approach['y'] == land['y']
     assert abs((land['x'] - approach['x']) / 1e7 * 111320.0 - 250.0) < 1.0
     assert approach['z'] == 30.0 and land['param4'] == 0.0
+
+
+def test_ardupilot_vtol_goto_flies_wingborne_points_wingborne(monkeypatch):
+    """Q_GUIDED_MODE left on after a hover leg made ArduPlane slow into a hover at
+    every wingborne detour point; it is now on only while hovering."""
+    import vtol_sdk
+    params = {'Q_GUIDED_MODE': 0.0}
+    sets = []
+
+    def set_param(n, v):
+        sets.append((n, v))
+        params[n] = float(v)
+        return True
+    monkeypatch.setattr(vtol_sdk, '_Q_GUIDED', None)
+    monkeypatch.setattr(vtol_sdk, '_get_param', lambda n, timeout=2.0: params.get(n))
+    monkeypatch.setattr(vtol_sdk, '_set_param', set_param)
+    monkeypatch.setattr(vtol_sdk, '_is_px4', lambda: False)
+    monkeypatch.setattr(vtol_sdk, 'get_flight_mode', lambda: 'GUIDED')
+    monkeypatch.setattr(vtol_sdk._sdk, '_send_position_target', lambda *a, **k: None)
+    hovering = [True]
+    monkeypatch.setattr(vtol_sdk, 'is_hovering', lambda: hovering[0])
+    assert vtol_sdk.goto(37.0, -122.0, 30.0)
+    assert params['Q_GUIDED_MODE'] == 1.0
+    assert vtol_sdk.goto(37.0, -122.0, 30.0) and len(sets) == 1     # no needless re-set
+    hovering[0] = False
+    assert vtol_sdk.goto(37.0, -122.0, 50.0)
+    assert params['Q_GUIDED_MODE'] == 0.0 and len(sets) == 2

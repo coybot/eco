@@ -94,6 +94,8 @@ class HostProfile:
     climb_rate_mps: Fact = field(default_factory=lambda: Fact(None))
     bank_limit_deg: Fact = field(default_factory=lambda: Fact(None))
     decel_mss: Fact = field(default_factory=lambda: Fact(None))      # braking it is set to
+    nav_period_s: Fact = field(default_factory=lambda: Fact(None))   # fixed-wing path-following period
+    nav_damping: Fact = field(default_factory=lambda: Fact(None))
     battery_cells: Fact = field(default_factory=lambda: Fact(None))
     battery_mah: Fact = field(default_factory=lambda: Fact(None))
     compute: Fact = field(default_factory=lambda: Fact(None))
@@ -104,11 +106,17 @@ class HostProfile:
     # ---- derived ---------------------------------------------------------
     @property
     def turn_radius_m(self) -> Optional[float]:
-        """A fixed-wing's tightest level turn: v^2 / (g tan(bank))."""
+        """A fixed-wing's tightest turn: the bank limit's v^2 / (g tan(bank)), or the
+        path-following controller's (L1 / NPFG: damping * period * v / 2 pi, the
+        sharpest it asks for), whichever is wider."""
         v, b = self.cruise_speed_mps.value, self.bank_limit_deg.value
         if self.vehicle.value not in ("plane", "vtol") or not v or not b:
             return None
-        return float(v) ** 2 / (G * math.tan(math.radians(min(float(b), 80.0))))
+        r = float(v) ** 2 / (G * math.tan(math.radians(min(float(b), 80.0))))
+        per, damp = self.nav_period_s.value, self.nav_damping.value
+        if per:
+            r = max(r, float(damp or 0.75) * float(per) * float(v) / (2.0 * math.pi))
+        return r
 
     @property
     def climb_gradient(self) -> Optional[float]:
@@ -228,6 +236,10 @@ def detect_fc(prof: HostProfile, vehicle: Optional[str], autopilot: Optional[str
             prof.bank_limit_deg = fact(n, b)
             n, c = _p(get_param, "TECS_CLMB_MAX")
             prof.climb_rate_mps = fact(n, c)
+            n, t = _p(get_param, "NAVL1_PERIOD")
+            prof.nav_period_s = fact(n, t)
+            n, d = _p(get_param, "NAVL1_DAMPING")
+            prof.nav_damping = fact(n, d)
         elif veh == "rover":
             n, v = _p(get_param, "WP_SPEED", "CRUISE_SPEED")
             prof.cruise_speed_mps = fact(n, v)
@@ -279,6 +291,10 @@ def detect_fc(prof: HostProfile, vehicle: Optional[str], autopilot: Optional[str
             prof.bank_limit_deg = fact(n, b)
             n, c = _p(get_param, "FW_T_CLMB_MAX")
             prof.climb_rate_mps = fact(n, c)
+            n, t = _p(get_param, "NPFG_PERIOD")
+            prof.nav_period_s = fact(n, t)
+            n, d = _p(get_param, "NPFG_DAMPING")
+            prof.nav_damping = fact(n, d)
         elif veh == "rover":
             n, v = _p(get_param, "RO_SPEED_LIM", "GND_SPEED_MAX")
             prof.cruise_speed_mps = fact(n, v)

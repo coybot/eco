@@ -248,6 +248,24 @@ def transition_to_hover(timeout_s=40):
 # Flying
 # =============================================================================
 
+_Q_GUIDED = None   # ArduPlane Q_GUIDED_MODE as last read or set here
+
+
+def _set_q_guided(on):
+    """ArduPlane Q_GUIDED_MODE: on, a GUIDED point is flown as a VTOL approach
+    (fly there, then hover); off, it is flown wingborne and circled. Left on after
+    a hover leg, every detour point of a wingborne flight slowed it back into a
+    hover. Read once, then set only when it must change."""
+    global _Q_GUIDED
+    if _Q_GUIDED is None:
+        _Q_GUIDED = _get_param('Q_GUIDED_MODE')
+    if _Q_GUIDED is not None and (_Q_GUIDED >= 1) == bool(on):
+        return True
+    ok = _set_param('Q_GUIDED_MODE', 1 if on else 0)
+    _Q_GUIDED = (1 if on else 0) if ok else None
+    return ok
+
+
 def goto(lat, lon, alt, max_alt=MAX_ALTITUDE, hover=None, yaw_deg=None):
     """Fly to a point (altitude above home). hover=None keeps the current state:
     hovering, it moves as a multicopter and hovers there; wingborne, it flies
@@ -260,10 +278,11 @@ def goto(lat, lon, alt, max_alt=MAX_ALTITUDE, hover=None, yaw_deg=None):
         # DO_REPOSITION: hovers at the point, or circles it when wingborne.
         _sdk._send_position_target(lat, lon, alt, yaw_deg if hovering else None)
         return True
-    if hovering:
-        # ArduPlane flies a GUIDED point as a fixed-wing unless Q_GUIDED_MODE is on.
-        if (_get_param('Q_GUIDED_MODE') or 0) < 1 and not _set_param('Q_GUIDED_MODE', 1):
-            _log("WARNING: Q_GUIDED_MODE not set: ArduPlane may fly this point wingborne")
+    # ArduPlane flies a GUIDED point as a fixed-wing unless Q_GUIDED_MODE is on,
+    # and as a fly-there-then-hover approach when it is.
+    if not _set_q_guided(hovering):
+        _log("WARNING: Q_GUIDED_MODE not set: ArduPlane may fly this point "
+             + ("wingborne" if hovering else "as a VTOL approach"))
     if get_flight_mode() != 'GUIDED' and not _plane._set_mode('GUIDED'):
         return False
     _sdk._send_position_target(lat, lon, alt, yaw_deg if hovering else None)
@@ -359,7 +378,7 @@ def _fly_over(lat, lon, radius_fn, timeout_s, skip_within_m):
 def _ardupilot_vtol_approach(lat, lon, timeout_s=300):
     """ArduPlane: GUIDED to the point with Q_GUIDED_MODE=1, and wait until it
     hovers within 5 m of it. A timeout lands where it is (warned), as PX4's does."""
-    if (_get_param('Q_GUIDED_MODE') or 0) < 1 and not _set_param('Q_GUIDED_MODE', 1):
+    if not _set_q_guided(True):
         _log("WARNING: Q_GUIDED_MODE not set: ArduPlane may circle the point instead")
     if get_flight_mode() != 'GUIDED' and not _plane._set_mode('GUIDED'):
         return False
