@@ -144,3 +144,17 @@ def test_path_following_tuning_widens_the_planned_turn():
     px4 = hp.detect("plane", "px4", params({"FW_AIRSPD_TRIM": 15.0, "FW_R_LIM": 50.0,
                                              "NPFG_PERIOD": 30.0, "NPFG_DAMPING": 0.7}), **NONE)
     assert px4.turn_radius_m == pytest.approx(0.7 * 30.0 * 15.0 / (2 * math.pi), rel=1e-3)
+
+
+def test_rover_steering_car_or_tank_on_each_autopilot():
+    car = hp.detect("rover", "ardupilot", params({"FRAME_CLASS": 1, "TURN_RADIUS": 0.9,
+                                                   "SERVO1_FUNCTION": 26, "SERVO3_FUNCTION": 70}), **NONE)
+    assert car.steering.value == "car" and car.turn_radius_m == 0.9
+    tank = hp.detect("rover", "ardupilot", params({"FRAME_CLASS": 1, "TURN_RADIUS": 0.9,
+                                                    "SERVO1_FUNCTION": 73, "SERVO3_FUNCTION": 74}), **NONE)
+    assert tank.steering.value == "tank" and tank.turn_radius_m is None
+    pcar = hp.detect("rover", "px4", params({"RA_WHEEL_BASE": 0.5, "RA_MAX_STR_ANG": 0.5}), **NONE)
+    assert pcar.steering.value == "car"
+    assert pcar.turn_radius_m == pytest.approx(0.5 / math.tan(0.5))
+    ptank = hp.detect("rover", "px4", params({"RD_WHEEL_TRACK": 0.3}), **NONE)
+    assert ptank.steering.value == "tank" and ptank.turn_radius_m is None

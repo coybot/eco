@@ -302,3 +302,68 @@ def test_vehicle_that_never_turns_on_command_still_gets_there():
     assert ok and not sim.hit
     assert nav.turns_on_command is False
     assert any("did not turn on command" in s for s in logs)
+
+
+class CarSim(Sim):
+    """A car-steered rover: forward only toward its point, turning no tighter
+    than R; reverse() backs it straight up."""
+
+    def __init__(self, start, speed, boxes, R, yaw_enu):
+        super().__init__("rover", start, speed, boxes)
+        self.R, self.yaw_enu, self.rev_until = R, yaw_enu, -1.0
+
+    def pose(self):
+        return (self.p[0], self.p[1], self.p[2], math.radians(90.0 - math.degrees(self.yaw_enu)))
+
+    def send(self, n, e, u, *a):
+        self.rev_until = -1.0
+        return super().send(n, e, u)
+
+    def brake(self):
+        self.cmd, self.rev_until = None, -1.0
+
+    def reverse(self, speed):
+        self.cmd, self.rev_until, self.rev_speed = None, self.t + 1.0, speed
+        return True
+
+    def _move(self, dt):
+        if self.t < self.rev_until:
+            self.p[:2] -= self.rev_speed * dt * np.array([math.cos(self.yaw_enu), math.sin(self.yaw_enu)])
+        elif self.cmd is not None and np.linalg.norm(self.cmd[:2] - self.p[:2]) > 0.3:
+            d = self.cmd[:2] - self.p[:2]
+            err = (math.atan2(d[1], d[0]) - self.yaw_enu + math.pi) % (2 * math.pi) - math.pi
+            step = self.speed * dt
+            self.yaw_enu += max(-step / self.R, min(step / self.R, err))
+            self.p[:2] += step * np.array([math.cos(self.yaw_enu), math.sin(self.yaw_enu)])
+        for b in self.boxes:
+            if b.inside(self.p):
+                self.hit = True
+        self.track.append(self.p.copy())
+
+
+def test_car_steered_rover_backs_up_for_room_to_turn():
+    """Stopped 2 m short of a wall with its goal round the side: rolling forward
+    to turn would take it into the wall, so it backs up first."""
+    wall = [Box(4.0, -10.0, 5.0, 6.0, 3.0)]
+    plan = avoid.plan_for_host(host("rover", [LIDAR], steering="car", min_turn_radius_m=2.0))
+    assert plan.profile.turn_radius_m == 2.0 and "reverses" in plan.describe()
+    sim = CarSim((2.0, 0.0, 0.0), 1.5, wall, R=2.0, yaw_enu=0.0)
+    logs = []
+    nav = avoid.AvoidNav(BoxSensor(wall), sim.pose, sim.send, lambda: plan.profile, brake_fn=sim.brake,
+                         log=logs.append, clock=sim.clock, sleep=sim.sleep, reverse_fn=sim.reverse)
+    ok = nav.goto(0.0, 12.0, 0.0, tol_m=1.5, timeout_s=200)
+    assert ok and not sim.hit
+    assert nav.stats.reverses > 0 and any("AVOID reverse" in s for s in logs)
+    # Without backing up it scraped past at 5 cm.
+    assert min_clearance(sim.track, wall) > 1.0
+
+
+def test_rover_that_cannot_reverse_stops_asking():
+    wall = [Box(4.0, -10.0, 5.0, 6.0, 3.0)]
+    plan = avoid.plan_for_host(host("rover", [LIDAR], steering="car", min_turn_radius_m=2.0))
+    sim = CarSim((2.0, 0.0, 0.0), 1.5, wall, R=2.0, yaw_enu=0.0)
+    logs = []
+    nav = avoid.AvoidNav(BoxSensor(wall), sim.pose, sim.send, lambda: plan.profile, brake_fn=sim.brake,
+                         log=logs.append, clock=sim.clock, sleep=sim.sleep, reverse_fn=lambda v: False)
+    assert nav.goto(0.0, 12.0, 0.0, tol_m=1.5, timeout_s=200)
+    assert nav.reverse_fn is None and any("cannot be told to reverse" in s for s in logs)

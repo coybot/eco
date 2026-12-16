@@ -391,7 +391,8 @@ class HardwareBackend:
         self._avoid = _avoid_mod.AvoidNav(
             sensor, self.get_pose, self._avoid_send, self._avoid_profile,
             brake_fn=self._avoid_brake, max_alt_m=max_alt, log=say,
-            face_travel=face, known_obstacles=known_obstacles, view_half_deg=half)
+            face_travel=face, known_obstacles=known_obstacles, view_half_deg=half,
+            reverse_fn=self._avoid_reverse if self._avoid_class() == "rover" else None)
 
     def _avoid_load_maps(self, host, say):
         """The host's obstacle maps as local columns, round the pose origin."""
@@ -470,6 +471,15 @@ class HardwareBackend:
         kw = {} if getattr(self, "_avoid_speed", None) is None else {"speed_mps": self._avoid_speed}
         yaw = heading_deg if heading_deg is not None else self._heading_hold_deg
         return self._sdk.goto(ll[0], ll[1], up_m, yaw_deg=yaw, **kw) is not False
+
+    def _avoid_reverse(self, speed_mps: float) -> bool:
+        """Back straight up (a car-steered rover making room to turn)."""
+        fn = getattr(self._sdk, "reverse", None)
+        try:
+            return bool(fn(speed_mps)) if fn is not None else False
+        except Exception as e:
+            print(f"AVOID reverse failed: {e}", flush=True)
+            return False
 
     def _avoid_brake(self) -> None:
         """Stop where it is. ArduCopter has a BRAKE mode (hold_here uses it: a

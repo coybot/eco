@@ -95,6 +95,8 @@ class HostProfile:
     bank_limit_deg: Fact = field(default_factory=lambda: Fact(None))
     decel_mss: Fact = field(default_factory=lambda: Fact(None))      # braking it is set to
     nav_period_s: Fact = field(default_factory=lambda: Fact(None))   # fixed-wing path-following period
+    steering: Fact = field(default_factory=lambda: Fact(None))       # rover: car | tank | omni
+    min_turn_radius_m: Fact = field(default_factory=lambda: Fact(None))  # car-steered rover
     nav_damping: Fact = field(default_factory=lambda: Fact(None))
     battery_cells: Fact = field(default_factory=lambda: Fact(None))
     battery_mah: Fact = field(default_factory=lambda: Fact(None))
@@ -109,6 +111,10 @@ class HostProfile:
         """A fixed-wing's tightest turn: the bank limit's v^2 / (g tan(bank)), or the
         path-following controller's (L1 / NPFG: damping * period * v / 2 pi, the
         sharpest it asks for), whichever is wider."""
+        if self.vehicle.value == "rover":
+            # A car-steered rover cannot turn on the spot; tank and omni ones can.
+            r = self.min_turn_radius_m.value
+            return float(r) if self.steering.value == "car" and r else None
         v, b = self.cruise_speed_mps.value, self.bank_limit_deg.value
         if self.vehicle.value not in ("plane", "vtol") or not v or not b:
             return None
@@ -147,8 +153,10 @@ class HostProfile:
                line("bank limit", self.bank_limit_deg, " deg"),
                line("battery cells", self.battery_cells), line("battery", self.battery_mah, " mAh"),
                line("computer", self.compute)]
+        if self.steering.value:
+            out.append(line("steering", self.steering))
         if self.turn_radius_m:
-            out.append(f"tightest turn: {self.turn_radius_m:.0f} m radius  (derived)")
+            out.append(f"tightest turn: {self.turn_radius_m:.1f} m radius  (derived)")
         if not self.sensors:
             out.append("sensors: none found")
         for s in self.sensors:
@@ -248,6 +256,19 @@ def detect_fc(prof: HostProfile, vehicle: Optional[str], autopilot: Optional[str
             if not d:
                 n, d = _p(get_param, "ATC_ACCEL_MAX")
             prof.decel_mss = fact(n, d) if d else Fact(None)
+            # Steering: an output set to throttle-left/right (73/74) is skid ("tank")
+            # steering; FRAME_TYPE 1-3 is omni; otherwise it steers like a car,
+            # down to TURN_RADIUS.
+            n, ft = _p(get_param, "FRAME_TYPE")
+            skid = next((f"SERVO{i}_FUNCTION" for i in range(1, 17)
+                         if (get_param(f"SERVO{i}_FUNCTION") or 0) in (73, 74)), None)
+            if ft and ft > 0:
+                prof.steering = Fact("omni", f"detected: parameter {n}")
+            elif skid:
+                prof.steering = Fact("tank", f"detected: parameter {skid}")
+            elif get_param("SERVO1_FUNCTION") is not None:
+                prof.steering = Fact("car", "detected: no skid-steer outputs")
+                prof.min_turn_radius_m = fact(*_p(get_param, "TURN_RADIUS"))
         else:
             # ArduCopter 4.7 renamed these to m/s (WPNAV_SPD); older ones are cm/s.
             n, v = _p(get_param, "WPNAV_SPD")
@@ -298,6 +319,17 @@ def detect_fc(prof: HostProfile, vehicle: Optional[str], autopilot: Optional[str
         elif veh == "rover":
             n, v = _p(get_param, "RO_SPEED_LIM", "GND_SPEED_MAX")
             prof.cruise_speed_mps = fact(n, v)
+            # Which rover module runs says how it steers.
+            wb, ang = get_param("RA_WHEEL_BASE"), get_param("RA_MAX_STR_ANG")
+            if wb is not None:
+                prof.steering = Fact("car", "detected: parameter RA_WHEEL_BASE")
+                if wb and ang and 0 < float(ang) < 1.5:          # rad
+                    prof.min_turn_radius_m = Fact(float(wb) / math.tan(float(ang)),
+                                                  "derived: RA_WHEEL_BASE / tan(RA_MAX_STR_ANG)")
+            elif get_param("RD_WHEEL_TRACK") is not None:
+                prof.steering = Fact("tank", "detected: parameter RD_WHEEL_TRACK")
+            elif get_param("RM_WHEEL_TRACK") is not None:
+                prof.steering = Fact("omni", "detected: parameter RM_WHEEL_TRACK")
         else:
             n, v = _p(get_param, "MPC_XY_CRUISE")
             prof.cruise_speed_mps = fact(n, v)

@@ -118,8 +118,11 @@ class AvoidPlan:
             out.append(f"  speed limit {self.speed_cap_mps:.1f} m/s (so it can stop in what it sees)")
         if self.face_travel:
             out.append("  turns to face where it is going")
-        if p.turn_radius_m:
+        if p.turn_radius_m and p.climb_gradient > 0:
             out.append(f"  plans turns of {p.turn_radius_m:.0f} m radius, climbs {p.climb_gradient * 100:.0f} m per 100 m")
+        elif p.turn_radius_m:
+            out.append(f"  steers like a car (turns no tighter than {p.turn_radius_m:.1f} m): "
+                       "reverses for room to turn")
         out += [f"  warning: {w}" for w in self.warnings]
         if not self.can_fly:
             out.append("  NOT ENABLED: nothing to avoid with")
@@ -129,6 +132,8 @@ class AvoidPlan:
 REACTION_S = 1.0      # a control tick + the autopilot taking a new target + its own ramp
 LOOMING_SPEED_MPS = 3.0   # with only a camera
 FACE_GIVE_UP_S = 8.0      # asked to turn on the spot and no turn by then: it does not
+REVERSE_M = 2.0           # a car-steered rover backs up at most this far for room to turn
+REVERSE_SPEED_MPS = 0.6
 
 
 def _covered_bins(sensors, step=10):
@@ -240,6 +245,8 @@ def plan_for_host(host, vehicle_class: Optional[str] = None, hovering: bool = Fa
             warn.append("cannot see above itself: climbs over obstacles only as far as it saw their tops")
     if vehicle_class == "rover":
         face = False                                        # it drives the way it faces
+        if host.turn_radius_m:                              # car-steered: cannot turn on the spot
+            prof = replace(prof, turn_radius_m=float(host.turn_radius_m))
     if strategy == "map":
         warn.append("map only: obstacles not on the map (new buildings, cranes, trees, wires) are not avoided")
     half = max((s.hfov_deg for s in half_from), default=0.0) / 2 if face else None
@@ -551,6 +558,7 @@ class AvoidStats:
     backoffs: int = 0
     max_alt_m: float = 0.0
     turn_radius_m: float = 0.0      # fixed-wing: the turn it was seen to fly (0: not yet)
+    reverses: int = 0
 
 
 class AvoidNav:
@@ -567,7 +575,7 @@ class AvoidNav:
                  max_alt_m: float = 120.0, log: Callable[[str], None] = print,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable = time.sleep,
                  face_travel: bool = False, known_obstacles: Optional[np.ndarray] = None,
-                 view_half_deg: Optional[float] = None):
+                 view_half_deg: Optional[float] = None, reverse_fn: Optional[Callable] = None):
         """face_travel: send a heading toward each target too (send_fn then gets
         it as a 4th argument, compass degrees), so sensors that see only ahead
         look where the vehicle goes. known_obstacles: (N, 3) local ENU points
@@ -590,6 +598,10 @@ class AvoidNav:
         self.pose_fn = pose_fn
         self.send_fn = send_fn
         self.brake_fn = brake_fn
+        # reverse_fn(speed_mps): drive straight back (a car-steered rover); None if it cannot
+        self.reverse_fn = reverse_fn
+        self._rev_from = None          # where the current reverse started
+        self._rev_next = -math.inf     # no new reverse before this (one per 6 s)
         self.profile_fn = profile_fn
         self.max_alt = float(max_alt_m)
         self.log = log
@@ -752,6 +764,13 @@ class AvoidNav:
         obs = self.map.points(band_lo, band_hi)
         obs_xy = obs[:, :2]
 
+        # 0a. a car-steered rover with a wall close ahead: it must roll forward to
+        # turn, so a detour to the side drove it into the wall a little more each
+        # time it braked and set off again. Reverse straight back for room first.
+        r = self._reverse(p, pose, obs_xy, prof)
+        if r is not None:
+            return r
+
         # 0. far too close: something inside 35 % of the clearance (it overshot a
         # stop, slid sideways, or the wall was out of view). Back off, and keep at
         # it until 60 % (a single threshold made it bob in and out of a tight gap).
@@ -867,6 +886,54 @@ class AvoidNav:
         self._carrot = c
         self._send(c[1], c[0], fly_alt if prof.can_climb else want_alt, "route", prof)
         return "route"
+
+    def _reverse(self, p, pose, obs_xy, prof: AvoidProfile) -> Optional[str]:
+        """A car-steered rover (turn_radius_m > 0 on a ground profile) that is
+        slow, with something inside its turning room ahead (2 turn radii plus the
+        clearance, a car's width either side), backs straight up: up to
+        REVERSE_M, while the way behind is clear. None when it need not."""
+        R = prof.turn_radius_m
+        if (self.reverse_fn is None or R <= 0 or prof.can_climb or prof.climb_gradient > 0
+                or len(pose) < 4 or not len(obs_xy)):
+            self._rev_from = None
+            return None
+        yaw = float(pose[3])
+        fwd = np.array([math.sin(yaw), math.cos(yaw)])           # compass yaw -> east, north
+        rel = obs_xy - p[:2]
+        along = rel @ fwd
+        side = np.abs(rel @ np.array([-fwd[1], fwd[0]]))
+        room = 2.0 * R + prof.clearance_m
+        width = 0.5 * prof.clearance_m + R
+        ahead = (along > 0) & (along < room) & (side < width)
+        behind = (along < 0) & (along > -(1.0 + 0.5 * prof.clearance_m)) & (side < 0.5 * prof.clearance_m)
+        if self._rev_from is None:
+            if (not ahead.any() or self._speed > 0.5 or behind.any()
+                    or self.clock() < self._rev_next):
+                return None
+            self._rev_from = p[:2].copy()
+            self.log(f"AVOID reverse: {float(along[ahead].min()):.1f} m ahead, needs {room:.1f} m "
+                     "to turn; backing up")
+        done = float(np.linalg.norm(p[:2] - self._rev_from)) >= REVERSE_M
+        if done or behind.any() or not ahead.any():
+            # Then drive on (route round) for a while before it may back up again:
+            # it must not reverse down the street.
+            self._rev_from = None
+            self._rev_next = self.clock() + 6.0
+            if self.brake_fn is not None:
+                self.brake_fn()
+            self._cmd = None
+            self._hist = []
+            return None
+        if not self.reverse_fn(REVERSE_SPEED_MPS):
+            # The autopilot will not back up (PX4 here): stop asking.
+            self.log("AVOID: the vehicle cannot be told to reverse; turning in place of backing up")
+            self.reverse_fn = None
+            self._rev_from = None
+            return None
+        self.stats.reverses += 1
+        self._carrot = None
+        self._cmd = None
+        return "reverse"
 
     def _turn_radius(self, p, prof: AvoidProfile, v) -> float:
         """The turn a fixed-wing really flies. The bank limit alone said 23 m for an

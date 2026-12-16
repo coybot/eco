@@ -1314,6 +1314,26 @@ def set_velocity(vx, vy, vz):
     ))
 
 
+def reverse(speed_mps=0.5):
+    """ArduRover: drive straight backwards at speed_mps (held ~3 s; send again to
+    keep going). A plain backward velocity makes ArduRover turn round and drive
+    forward; a zero turn rate with it makes it back up. Returns False where this
+    is not supported (PX4, or not a rover)."""
+    if _pilot_refuses("VELOCITY"):
+        return False
+    _connect_locked()
+    if _is_px4():
+        return False
+    speed = _clamp(abs(float(speed_mps)), 0.0, MAX_VELOCITY, "reverse speed")
+    _mav_send(lambda m: m.mav.set_position_target_local_ned_send(
+        0, m.target_system, m.target_component,
+        mavutil.mavlink.MAV_FRAME_BODY_NED,
+        0b0000010111000111,            # velocity + yaw rate; position, accel, yaw ignored
+        0, 0, 0, -speed, 0, 0, 0, 0, 0, 0, 0
+    ))
+    return True
+
+
 # --------------------------------------------------------------------------- PX4 Offboard
 # PX4 follows velocity setpoints only in Offboard, which it grants once a setpoint
 # stream is running and leaves (failsafe) when the stream stops for COM_OF_LOSS_T.
