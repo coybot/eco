@@ -125,7 +125,7 @@ class AvoidPlan:
         return "\n".join(out)
 
 
-REACTION_S = 0.6      # a control tick + the autopilot taking a new target
+REACTION_S = 1.0      # a control tick + the autopilot taking a new target + its own ramp
 LOOMING_SPEED_MPS = 3.0   # with only a camera
 
 
@@ -575,6 +575,7 @@ class AvoidNav:
         self.face_travel = bool(face_travel)
         self.view_half = view_half_deg
         self._face_hdg = None
+        self._speed = 0.0
         self.known = np.zeros((0, 3)) if known_obstacles is None else np.asarray(known_obstacles, float)
         self._pose = None
         self.sensor = sensor
@@ -665,7 +666,24 @@ class AvoidNav:
             if (hdg is not None and self.view_half is not None and why not in ("face", "back_off")
                     and (prof is None or prof.can_stop) and len(self._pose) > 3):
                 yaw = math.degrees(float(self._pose[3]))          # compass, as poses carry it
-                if abs((hdg - yaw + 180.0) % 360.0 - 180.0) > max(10.0, self.view_half):
+                err = (hdg - yaw + 180.0) % 360.0 - 180.0
+                moving = self._speed > 1.0
+                if (abs(err) > max(10.0, self.view_half) and prof is not None and moving
+                        and abs(err) < self.view_half + 60.0):
+                    # Already moving and a modest turn: keep moving inside what it can
+                    # see, along the edge of its view toward the new way, while it
+                    # turns; a sudden stop overshot. From a standstill, or for a big
+                    # turn, it turns on the spot first.
+                    edge = math.radians(yaw + math.copysign(max(0.0, self.view_half - 5.0), err))
+                    reach = min(math.hypot(de, dn), prof.lookahead_m)
+                    q = (float(self._pose[0]) + reach * math.sin(edge), float(self._pose[1]) + reach * math.cos(edge))
+                    obs = self.map.points(float(self._pose[2]) - prof.band_m, float(self._pose[2]) + prof.band_m)
+                    if reach > 1.0 and segment_clear(obs[:, :2], self._pose, q, prof.clearance_m):
+                        self.send_fn(q[1], q[0], u, hdg)
+                        self._cmd = (q[1], q[0], u, why)
+                        self.log(f"AVOID {why} (turning, inside the view): N={q[1]:.1f} E={q[0]:.1f}")
+                        return
+                if abs(err) > max(10.0, self.view_half):
                     # Look before moving: turn on the spot toward where it is going.
                     here = (float(self._pose[1]), float(self._pose[0]), float(self._pose[2]))
                     if (self._cmd is not None and self._cmd[3] == "face"
@@ -693,6 +711,7 @@ class AvoidNav:
         self.stats.ticks += 1
         self.stats.max_alt_m = max(self.stats.max_alt_m, float(pose[2]))
         v = self._velocity(pose)
+        self._speed = 0.0 if v is None else float(np.hypot(v[0], v[1]))
         if not self._sense(prof, pose):
             if prof.can_stop and self.brake_fn is not None:
                 self.brake_fn()
