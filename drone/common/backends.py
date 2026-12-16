@@ -164,12 +164,16 @@ class HardwareBackend:
                  camera_pitch_deg: Optional[float] = None,
                  camera_vfov_deg: Optional[float] = None,
                  camera_mount: Tuple[float, float] = (0.0, 0.0),
-                 max_ground_range_m: Optional[float] = 40.0):
+                 max_ground_range_m: Optional[float] = 40.0,
+                 avoid_sensor=None):
         """With `camera_pitch_deg` and `camera_vfov_deg` set (camera calibrated, pitched
         down), detections are placed where their box's foot meets the ground
         (`world_from_ground_pixel`), out to `max_ground_range_m`. Without them, the old
         range-from-box-size and bearing path is used, unchanged. `camera_mount` is the
-        camera's (forward, up) offset on the body, metres."""
+        camera's (forward, up) offset on the body, metres.
+
+        With `avoid_sensor` (an avoid.RangeSensor), every goto() flies round the
+        obstacles it sees (see enable_avoidance)."""
         self._camera_pitch_deg = camera_pitch_deg
         self._camera_vfov_deg = camera_vfov_deg
         self._camera_mount = camera_mount
@@ -187,6 +191,10 @@ class HardwareBackend:
         # since a real fixed-wing navigates by lat/lon, not an ENU world frame.
         self._plane_origin_latlon = None
         self._heading_hold_deg = None
+        self._avoid = None
+        self._hover_cache = (0.0, True)
+        if avoid_sensor is not None:
+            self.enable_avoidance(avoid_sensor)
 
     def hold_heading(self, yaw_deg):
         """Hold this compass heading (deg, 0 = north) on every goto() until
@@ -336,11 +344,194 @@ class HardwareBackend:
         # call doesn't crash on a quad-only rig.
         if self._sdk is not None and hasattr(self._sdk, "set_velocity"):
             try:
-                self._sdk.set_velocity(airspeed, 0.0, climb)
+                # set_velocity's third axis is DOWN; climb is up.
+                self._sdk.set_velocity(airspeed, 0.0, -climb)
             except Exception:
                 pass
 
-    def goto(self, north_m: float, east_m: float, alt_m: float):
+    # --- obstacle avoidance (avoid.py) -------------------------------------
+    def enable_avoidance(self, sensor, log=None, speed_mps: Optional[float] = None,
+                         host=None, known_obstacles=None) -> None:
+        """Fly every goto() round obstacles: copter, rover, plane and VTOL, on
+        ArduPilot and PX4 alike. The avoider sends the same position targets
+        goto() always has, one short leg at a time, so it needs nothing from the
+        flight controller beyond what goto() already uses. goto() then waits for
+        arrival on every vehicle (a plane: within its circling radius).
+
+        sensor=None turns it off. host: the vehicle's HostProfile
+        (host_profile.detect / detect_from_sdk); avoidance then fits itself to it
+        (avoid.plan_for_host): speed it can stop in, facing the way it goes with
+        sensors that see only ahead, the plane's own turn and climb. known_obstacles:
+        (N, 3) local ENU points from a pre-loaded map. speed_mps: ground speed for
+        a multicopter or rover; None keeps the autopilot's default, or the
+        host-derived limit when that is lower."""
+        self._avoid_speed = speed_mps
+        self._avoid_host = host
+        if sensor is None:
+            self._avoid = None
+            return
+        import avoid as _avoid_mod
+        say = log or (lambda m: print(m, flush=True))
+        face, half = False, None
+        if host is not None:
+            vc = self._avoid_class()
+            plan = _avoid_mod.plan_for_host(host, vc, hovering=False)
+            say(plan.describe())
+            face, half = plan.face_travel, plan.view_half_deg
+            if plan.speed_cap_mps is not None and vc in ("quadcopter", "rover"):
+                self._avoid_speed = (plan.speed_cap_mps if speed_mps is None
+                                     else min(speed_mps, plan.speed_cap_mps))
+            if vc == "vtol":
+                hp_ = _avoid_mod.plan_for_host(host, vc, hovering=True)
+                face, half = hp_.face_travel, hp_.view_half_deg
+        if known_obstacles is None and host is not None and host.maps:
+            known_obstacles = self._avoid_load_maps(host, say)
+        max_alt = (self._plane.MAX_ALTITUDE if self._is_fixedwing()
+                   else getattr(self._sdk, "MAX_ALTITUDE", 120.0))
+        self._avoid = _avoid_mod.AvoidNav(
+            sensor, self.get_pose, self._avoid_send, self._avoid_profile,
+            brake_fn=self._avoid_brake, max_alt_m=max_alt, log=say,
+            face_travel=face, known_obstacles=known_obstacles, view_half_deg=half)
+
+    def _avoid_load_maps(self, host, say):
+        """The host's obstacle maps as local columns, round the pose origin."""
+        import obstacle_maps
+        try:
+            if self._is_fixedwing():
+                if self._plane_origin_latlon is None:
+                    self.get_pose()                 # fixes the origin
+                origin = self._plane_origin_latlon
+            else:
+                origin = self._sdk._offset_origin()
+        except Exception:
+            origin = None
+        if origin is None:
+            say("maps: not loaded, no position yet to place them")
+            return None
+        cell = 5.0 if self._is_fixedwing() else 2.0
+        return obstacle_maps.load_maps(host.maps, origin[0], origin[1], cell_m=cell, log=say)
+
+    def _avoid_class(self) -> str:
+        if self._is_fixedwing():
+            return self._vehicle_class
+        family = getattr(self._sdk, "_vehicle_family", None)
+        if self._vehicle_class == "rover" or family == "rover":
+            return "rover"
+        return "quadcopter"
+
+    def _vtol_hovering(self) -> bool:
+        """vtol_sdk.is_hovering(), asked at most every 2 s (it is a MAVLink read)."""
+        t, hov = self._hover_cache
+        now = time.monotonic()
+        if now - t > 2.0:
+            try:
+                hov = bool(self._plane.is_hovering())
+            except Exception:
+                pass
+            self._hover_cache = (now, hov)
+        return hov
+
+    def _avoid_profile(self):
+        import avoid as _avoid_mod
+        vc = self._avoid_class()
+        hov = vc == "vtol" and self._vtol_hovering()
+        host = getattr(self, "_avoid_host", None)
+        if host is None:
+            return _avoid_mod.profile_for(vc, hov)
+        key = (vc, hov)
+        cache = getattr(self, "_avoid_plans", None)
+        if cache is None or cache[0] is not host:
+            cache = self._avoid_plans = (host, {})
+        if key not in cache[1]:
+            cache[1][key] = _avoid_mod.plan_for_host(host, vc, hov).profile
+        return cache[1][key]
+
+    def _offset_latlon(self, north_m: float, east_m: float):
+        if self._is_fixedwing():
+            return self._plane_offset_to_latlon(north_m, east_m)
+        origin = self._sdk._offset_origin()
+        if origin is None:
+            return None
+        return (origin[0] + north_m / 111320.0,
+                origin[1] + east_m / (111320.0 * math.cos(math.radians(origin[0]))))
+
+    def _avoid_send(self, north_m: float, east_m: float, up_m: float,
+                    heading_deg: Optional[float] = None) -> bool:
+        """heading_deg: face this way (the avoider asks when its sensors see only
+        ahead); otherwise any heading hold set with set_heading_hold applies."""
+        ll = self._offset_latlon(north_m, east_m)
+        if ll is None:
+            return False
+        if self._is_fixedwing():
+            if heading_deg is not None and self._vehicle_class == "vtol" and self._vtol_hovering():
+                return self._plane.goto(ll[0], ll[1], up_m, max_alt=self._plane.MAX_ALTITUDE,
+                                        yaw_deg=heading_deg) is not False
+            return self._plane.goto(ll[0], ll[1], up_m, max_alt=self._plane.MAX_ALTITUDE) is not False
+        kw = {} if getattr(self, "_avoid_speed", None) is None else {"speed_mps": self._avoid_speed}
+        yaw = heading_deg if heading_deg is not None else self._heading_hold_deg
+        return self._sdk.goto(ll[0], ll[1], up_m, yaw_deg=yaw, **kw) is not False
+
+    def _avoid_brake(self) -> None:
+        """Stop where it is. ArduCopter has a BRAKE mode (hold_here uses it: a
+        new position target alone overshoots); PX4 and ArduRover stop on a
+        position target at the current point; a hovering VTOL holds; a plane
+        cannot stop (the avoider never asks it to)."""
+        try:
+            if self._is_fixedwing():
+                if self._vehicle_class == "vtol" and self._vtol_hovering():
+                    self._plane.hold()
+                return
+            sdk = self._sdk
+            px4 = bool(getattr(sdk, "_is_px4", lambda: False)())
+            if not px4 and self._avoid_class() == "quadcopter" and hasattr(sdk, "hold_here"):
+                sdk.hold_here(brake_first=True)
+                return
+            if not px4 and self._avoid_class() == "rover" and hasattr(sdk, "_switch_mode"):
+                # ArduRover told to drive to where it already is overshoots and
+                # turns back; HOLD stops it, and GUIDED entered from a stop holds
+                # there until the next target.
+                if sdk._switch_mode("HOLD", timeout=3) and sdk._switch_mode("GUIDED", timeout=3):
+                    return
+            pos = sdk._fresh_position(timeout=2.0)
+            if pos is not None:
+                sdk._send_position_target(pos[0], pos[1], pos[2])
+        except Exception as e:
+            print(f"AVOID brake failed: {e}", flush=True)
+
+    def _avoid_should_stop(self) -> bool:
+        for sdk in (self._sdk, self._plane):
+            if sdk is None:
+                continue
+            ev = getattr(sdk, "_abort_event", None)
+            if ev is not None and ev.is_set():
+                return True
+            if getattr(sdk, "_battery_guard_trip", None):
+                return True
+            if getattr(sdk, "_pilot_control", None) is not None:
+                return True
+        return False
+
+    def _avoid_goto(self, north_m, east_m, alt_m, tol_m=None, timeout_s=None) -> bool:
+        vc = self._avoid_class()
+        if tol_m is None:
+            tol_m = {"fixedwing": None, "vtol": None}.get(vc, 1.0)
+        if tol_m is None:   # wingborne: it circles the point, so "there" is that circle
+            hov = vc == "vtol" and self._vtol_hovering()
+            tol_m = 2.0 if hov else getattr(self._plane, "DEFAULT_LOITER_RADIUS", 60.0) + 25.0
+        if vc == "rover":
+            pose = self.get_pose()
+            alt_m = pose[2] if pose is not None else 0.0
+        return self._avoid.goto(north_m, east_m, alt_m, tol_m=tol_m, timeout_s=timeout_s,
+                                should_stop=self._avoid_should_stop)
+
+    def goto(self, north_m: float, east_m: float, alt_m: float,
+             timeout_s: Optional[float] = None, tol_m: Optional[float] = None):
+        if self._avoid is not None and (self._is_fixedwing() or self._fc_nav()):
+            try:
+                return self._avoid_goto(north_m, east_m, alt_m, tol_m=tol_m, timeout_s=timeout_s)
+            except Exception as e:
+                print(f"AVOID goto failed: {e}", flush=True)
+                return False
         if self._is_fixedwing():
             lat, lon = self._plane_offset_to_latlon(north_m, east_m)
             # max_alt MUST be passed explicitly here — self._plane.goto is
@@ -354,10 +545,14 @@ class HardwareBackend:
             return self._plane.goto(lat, lon, alt_m, max_alt=self._plane.MAX_ALTITUDE)
         if self._fc_nav():
             try:
+                kw = {}
+                if timeout_s is not None:
+                    kw["timeout_s"] = timeout_s
+                if tol_m is not None:
+                    kw["tol_m"] = tol_m
                 if self._heading_hold_deg is not None:
-                    return bool(self._sdk.goto_offset(north_m, east_m, alt_m,
-                                                      yaw_deg=self._heading_hold_deg))
-                return bool(self._sdk.goto_offset(north_m, east_m, alt_m))
+                    kw["yaw_deg"] = self._heading_hold_deg
+                return bool(self._sdk.goto_offset(north_m, east_m, alt_m, **kw))
             except Exception:
                 return False
         if self._nav is None:

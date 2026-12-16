@@ -1,0 +1,227 @@
+"""Avoidance fitted to the vehicle (avoid.plan_for_host): rules from a detected
+HostProfile, then flights in the box world with realistic kit: a forward-only
+depth camera that must face its way, and a plane that knows a tower only from a map."""
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import avoid  # noqa: E402
+import host_profile as hp  # noqa: E402
+from test_avoid import Box, BoxSensor, Sim, min_clearance  # noqa: E402
+
+
+def host(vehicle, sensors=(), maps=(), **facts):
+    p = hp.HostProfile(vehicle=hp.Fact(vehicle, "test"))
+    for k, v in facts.items():
+        setattr(p, k, hp.Fact(v, "test"))
+    p.sensors = list(sensors)
+    p.maps = [hp.MapData(k, f"/maps/{k}") for k in maps]
+    return p
+
+
+D435 = hp.Sensor("depth_camera", "D435i", az_deg=0, el_deg=0, hfov_deg=87, vfov_deg=58,
+                 min_range_m=0.3, max_range_m=10.0, source="test")
+LIDAR = hp.Sensor("lidar_2d", "RPLidar", az_deg=0, el_deg=0, hfov_deg=360, max_range_m=12.0,
+                  source="test")
+RADAR = hp.Sensor("radar", "radar", az_deg=0, el_deg=0, hfov_deg=120, vfov_deg=30,
+                  max_range_m=250.0, source="test")
+DOWN_RF = hp.Sensor("rangefinder", "lidar-lite", az_deg=0, el_deg=-90, max_range_m=40.0,
+                    source="test")
+
+
+# ---------------------------------------------------------------- the rules
+def test_copter_with_a_forward_camera_slows_and_faces_its_way():
+    plan = avoid.plan_for_host(host("copter", [D435], cruise_speed_mps=10.0))
+    assert plan.strategy == "sensors" and plan.can_fly
+    assert plan.face_travel and not plan.covers_all_round
+    assert plan.speed_cap_mps == pytest.approx(avoid.stop_speed(10.0, 3.0, 2.0))
+    assert 3.5 < plan.speed_cap_mps < 5.0                 # stops inside 10 m
+    assert plan.profile.max_range_m == 10.0 and plan.profile.lookahead_m == 7.0
+    v = plan.speed_cap_mps                                # the stop really fits
+    assert v * avoid.REACTION_S + v * v / (2 * 2.0) <= 10.0 - 3.0 + 1e-9
+
+
+def test_rover_with_an_all_round_lidar_does_not_need_to_turn():
+    plan = avoid.plan_for_host(host("rover", [LIDAR]), "rover")
+    assert plan.covers_all_round and not plan.face_travel
+    assert plan.profile.max_range_m == 12.0
+
+
+def test_a_downward_rangefinder_is_not_an_obstacle_sensor():
+    plan = avoid.plan_for_host(host("copter", [DOWN_RF]))
+    assert plan.strategy == "none" and not plan.can_fly
+
+
+def test_plane_uses_its_own_turn_and_climb():
+    h = host("plane", [RADAR], cruise_speed_mps=25.0, bank_limit_deg=40.0, climb_rate_mps=4.0)
+    plan = avoid.plan_for_host(h)
+    assert plan.profile.turn_radius_m == pytest.approx(h.turn_radius_m)
+    assert plan.profile.climb_gradient == pytest.approx(0.8 * 4.0 / 25.0)
+    assert not plan.face_travel and plan.warnings == ()
+
+
+def test_plane_with_a_short_sensor_and_no_map_is_warned():
+    short = hp.Sensor("depth_camera", "D455", az_deg=0, el_deg=0, hfov_deg=87, vfov_deg=58,
+                      max_range_m=20.0, source="test")
+    plan = avoid.plan_for_host(host("plane", [short], cruise_speed_mps=22.0, bank_limit_deg=45.0))
+    assert any("needs" in w and "map" in w for w in plan.warnings)
+    with_map = avoid.plan_for_host(host("plane", [short], ["buildings"],
+                                        cruise_speed_mps=22.0, bank_limit_deg=45.0))
+    assert with_map.strategy == "sensors+map" and not any("needs" in w for w in with_map.warnings)
+
+
+def test_map_only_and_nothing_at_all():
+    m = avoid.plan_for_host(host("plane", maps=["buildings"]))
+    assert m.strategy == "map" and m.can_fly
+    assert any("not on the map" in w for w in m.warnings)
+    none = avoid.plan_for_host(host("copter"))
+    assert none.strategy == "none" and not none.can_fly
+    assert "NOT ENABLED" in none.describe()
+
+
+def test_camera_with_unknown_pointing_is_not_trusted():
+    loose = hp.Sensor("depth_camera", "OAK-D", hfov_deg=73, max_range_m=12.0, source="test")
+    plan = avoid.plan_for_host(host("copter", [loose]))
+    assert plan.strategy == "none"
+    assert any("pointing direction is unknown" in w for w in plan.warnings)
+
+
+def test_vtol_hovering_and_wingborne_differ():
+    h = host("vtol", [RADAR, D435], cruise_speed_mps=20.0, bank_limit_deg=45.0)
+    wing = avoid.plan_for_host(h, "vtol", hovering=False)
+    hover = avoid.plan_for_host(h, "vtol", hovering=True)
+    assert wing.profile.turn_radius_m > 0 and wing.speed_cap_mps is None
+    assert hover.profile.turn_radius_m == 0 and hover.speed_cap_mps is not None
+
+
+# ---------------------------------------------------------------- flights
+class FacingSim(Sim):
+    """Copter that turns to a commanded heading (90 deg/s) and flies at `speed`."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.yaw_enu = 0.0
+        self.want_yaw = None
+
+    def pose(self):           # compass yaw, as backends report it
+        return (self.p[0], self.p[1], self.p[2], math.radians(90.0 - math.degrees(self.yaw_enu)))
+
+    def send(self, n, e, u, heading_deg=None):
+        if heading_deg is not None:
+            self.want_yaw = math.radians(90.0 - heading_deg)
+        return super().send(n, e, u)
+
+    def _move(self, dt):
+        if self.want_yaw is not None:
+            err = (self.want_yaw - self.yaw_enu + math.pi) % (2 * math.pi) - math.pi
+            self.yaw_enu += max(-math.pi / 2 * dt, min(math.pi / 2 * dt, err))
+        super()._move(dt)
+
+
+class FovSensor(BoxSensor):
+    """Sees only inside hfov x vfov around the vehicle's heading, up to range_m."""
+
+    def __init__(self, boxes, sim, hfov, vfov, range_m):
+        super().__init__(boxes)
+        self.sim, self.hfov, self.vfov, self.range_m = sim, hfov, vfov, range_m
+
+    def scan(self, pose, az_deg, el_deg, max_range):
+        r = super().scan(pose, az_deg, el_deg, min(max_range, self.range_m))
+        yaw = math.degrees(self.sim.yaw_enu)
+        for j, a in enumerate(az_deg):
+            if abs((a - yaw + 180) % 360 - 180) > self.hfov / 2:
+                r[:, j] = np.nan
+        for i, e in enumerate(el_deg):
+            if abs(e) > self.vfov / 2:
+                r[i, :] = np.nan
+        return r
+
+
+def _fly_copter(face):
+    wall = [Box(20, -12, 24, 12, 60)]
+    start, goal = (0, 0, 10), (45, 0, 10)
+    sim = FacingSim("copter", start, 0.0, wall)
+    plan = avoid.plan_for_host(host("copter", [D435]))
+    sim.speed = plan.speed_cap_mps
+    sensor = FovSensor(wall, sim, 87, 58, 10.0)
+    nav = avoid.AvoidNav(sensor, sim.pose, sim.send, lambda: plan.profile, brake_fn=sim.brake,
+                         max_alt_m=20.0, log=lambda s: None, clock=sim.clock, sleep=sim.sleep,
+                         face_travel=face, view_half_deg=plan.view_half_deg if face else None)
+    # Start facing away from the goal: a forward camera then sees nothing ahead.
+    sim.yaw_enu = math.pi
+    ok = nav.goto(goal[1], goal[0], goal[2], tol_m=1.5, timeout_s=300)
+    return ok, sim, wall
+
+
+def test_forward_camera_copter_goes_round_when_it_faces_its_way():
+    ok, sim, wall = _fly_copter(face=True)
+    assert ok and not sim.hit
+    assert min_clearance(sim.track, wall) > 1.5
+
+
+def test_forward_camera_copter_facing_backwards_hits_the_wall():
+    """The reason for face_travel: the same kit, never turning, flies blind."""
+    ok, sim, wall = _fly_copter(face=False)
+    assert sim.hit
+
+
+def test_plane_avoids_a_tower_it_knows_only_from_a_map():
+    tower = [Box(300, -40, 360, 40, 400)]
+    pts = np.array([(x, y, 400.0) for x in range(300, 361, 5) for y in range(-40, 41, 5)], float)
+    plan = avoid.plan_for_host(host("plane", maps=["buildings"], cruise_speed_mps=20.0,
+                                    bank_limit_deg=40.0))
+
+    class Blind:
+        def scan(self, pose, az, el, rmax):
+            return np.full((len(el), len(az)), np.nan)
+
+    def fly(known):
+        sim = Sim("plane", (0, 0, 60), 20.0, tower)
+        nav = avoid.AvoidNav(Blind(), sim.pose, sim.send, lambda: plan.profile, max_alt_m=120.0,
+                             log=lambda s: None, clock=sim.clock, sleep=sim.sleep,
+                             known_obstacles=known)
+        ok = nav.goto(0, 700, 60, tol_m=60, timeout_s=600)
+        return ok, sim
+
+    ok, sim = fly(pts)
+    assert ok and not sim.hit and min_clearance(sim.track, tower) > 10
+    _, blind = fly(None)
+    assert blind.hit
+
+
+FWD_CAM = hp.Sensor("camera", "USB camera", az_deg=0, el_deg=0, hfov_deg=70, vfov_deg=50,
+                    source="config")
+DOWN_CAM = hp.Sensor("camera", "survey camera", az_deg=0, el_deg=-90, hfov_deg=70, source="config")
+
+
+def test_a_forward_camera_alone_means_looming_and_slow():
+    plan = avoid.plan_for_host(host("copter", [FWD_CAM, DOWN_CAM]))
+    assert plan.strategy == "camera (looming)" and plan.can_fly
+    assert plan.speed_cap_mps == avoid.LOOMING_SPEED_MPS and plan.face_travel
+    assert plan.view_half_deg == 35.0
+    assert any("single camera" in w for w in plan.warnings)
+    down_only = avoid.plan_for_host(host("copter", [DOWN_CAM]))
+    assert down_only.strategy == "none"
+    plane = avoid.plan_for_host(host("plane", [FWD_CAM], cruise_speed_mps=20.0, bank_limit_deg=40.0))
+    assert any("camera alone" in w for w in plane.warnings)
+
+
+def test_copter_too_close_to_a_wall_backs_off_first():
+    wall = [Box(5, -10, 8, 10, 60)]
+    sim = FacingSim("copter", (4.0, 0, 10), 2.0, wall)       # 1 m from the wall, facing it
+    plan = avoid.plan_for_host(host("copter", [D435]))
+    nav = avoid.AvoidNav(FovSensor(wall, sim, 87, 58, 10.0), sim.pose, sim.send, lambda: plan.profile,
+                         brake_fn=sim.brake, max_alt_m=20.0, log=lambda s: None, clock=sim.clock,
+                         sleep=sim.sleep, face_travel=True, view_half_deg=plan.view_half_deg)
+    sim.yaw_enu = 0.0
+    nav.step((4.0, 30.0, 10.0), plan.profile)                 # sees the wall
+    assert nav.step((4.0, 30.0, 10.0), plan.profile) == "back_off"
+    assert sim.cmd[0] < 4.0                                    # away from the wall (west)
+    ok = nav.goto(30.0, 4.0, 10.0, tol_m=1.5, timeout_s=200)
+    assert ok and not sim.hit and nav.stats.backoffs >= 1

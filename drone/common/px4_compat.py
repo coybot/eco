@@ -285,12 +285,13 @@ MAV_FRAME_GLOBAL_RELATIVE_ALT = 3
 
 
 def send_reposition(conn, lat, lon, alt_amsl_m, yaw_rad=math.nan, radius_m=0.0,
-                    frame=MAV_FRAME_GLOBAL):
+                    frame=MAV_FRAME_GLOBAL, speed_mps=-1.0):
     """Fly a vehicle to a point (MAV_CMD_DO_REPOSITION, which also puts it in
     Hold so it stays there: a copter hovers, a plane circles it). PX4 reads the
     altitude as AMSL. `yaw_rad` is the heading to hold (radians, 0 = north,
     clockwise); NaN leaves it to PX4. `radius_m` is a plane's loiter radius
-    (0 = its default, NAV_LOITER_RAD).
+    (0 = its default, NAV_LOITER_RAD). `speed_mps` is the ground speed to fly
+    there at; -1 leaves PX4's default.
 
     ArduPlane takes it too, and needs it: its GUIDED mode reads only the
     altitude of a SET_POSITION_TARGET_GLOBAL_INT. There pass
@@ -299,7 +300,7 @@ def send_reposition(conn, lat, lon, alt_amsl_m, yaw_rad=math.nan, radius_m=0.0,
         conn.target_system, conn.target_component,
         frame,                   # lat/lon in 1e7 deg; z AMSL (GLOBAL) or above home
         MAV_CMD_DO_REPOSITION, 0, 0,
-        -1.0,                    # ground speed: the vehicle default
+        float(speed_mps),        # ground speed: -1 = the vehicle default
         1,                       # MAV_DO_REPOSITION_FLAGS_CHANGE_MODE
         float(radius_m),         # loiter radius (planes): 0 = default
         float(yaw_rad),          # yaw: NaN = unchanged

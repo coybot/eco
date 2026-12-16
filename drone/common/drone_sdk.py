@@ -1189,7 +1189,7 @@ def _disarm_if_on_ground(since_amsl=None):
         _log(str(e))
 
 
-def goto(lat, lon, alt, max_alt=MAX_ALTITUDE, yaw_deg=None):
+def goto(lat, lon, alt, max_alt=MAX_ALTITUDE, yaw_deg=None, speed_mps=None):
     """Fly to GPS coordinates.
 
     yaw_deg: compass heading to hold on the way (0 = north, clockwise). None
@@ -1217,10 +1217,10 @@ def goto(lat, lon, alt, max_alt=MAX_ALTITUDE, yaw_deg=None):
                 _log(f"GOTO REFUSED: {reason}")
                 return False
     print(f"Flying to ({lat}, {lon}) at {alt}m...")
-    _send_position_target(lat, lon, alt, yaw_deg)
+    _send_position_target(lat, lon, alt, yaw_deg, speed_mps)
 
 
-def _send_position_target(lat, lon, alt_rel_m, yaw_deg=None):
+def _send_position_target(lat, lon, alt_rel_m, yaw_deg=None, speed_mps=None):
     """Command the aircraft to a point (alt relative to home): ArduPilot takes a
     GUIDED position setpoint, PX4 a DO_REPOSITION (which leaves it in Hold).
 
@@ -1231,7 +1231,13 @@ def _send_position_target(lat, lon, alt_rel_m, yaw_deg=None):
     yaw_rad = math.radians(yaw_deg % 360.0) if yaw_deg is not None else None
     if _is_px4():
         amsl = _px4_amsl(alt_rel_m)
-        if yaw_rad is None:
+        # speed_mps: PX4's DO_REPOSITION ground speed; None = its default
+        # (on ArduPilot a DO_CHANGE_SPEED below sets it instead).
+        if speed_mps is not None:
+            yaw = math.nan if yaw_rad is None else yaw_rad
+            _mav_send(lambda m: _px4.send_reposition(m, lat, lon, amsl, yaw,
+                                                     speed_mps=float(speed_mps)))
+        elif yaw_rad is None:
             _mav_send(lambda m: _px4.send_reposition(m, lat, lon, amsl))
         else:
             _mav_send(lambda m: _px4.send_reposition(m, lat, lon, amsl, yaw_rad))
@@ -1252,6 +1258,36 @@ def _send_position_target(lat, lon, alt_rel_m, yaw_deg=None):
         int(lat * 1e7), int(lon * 1e7), alt_rel_m,
         0, 0, 0, 0, 0, 0, yaw_rad or 0.0, 0
     ))
+    if speed_mps is not None:
+        # After the target: ArduCopter GUIDED resets its speed to WPNAV_SPD when
+        # a position target switches it into position control (pva_control_start).
+        _ardupilot_speed(float(speed_mps))
+
+
+_ap_speed_sent = None
+
+
+def _ardupilot_speed(speed_mps):
+    """ArduCopter / ArduRover GUIDED fly at WPNAV_SPD (WPNAV_SPEED before 4.7) /
+    WP_SPEED; DO_CHANGE_SPEED (ground speed) overrides it until the next mode
+    change (a brake is one). Sent when the asked speed changes, when the flight
+    mode has changed since, and every 5 s."""
+    global _ap_speed_sent
+    now = time.monotonic()
+    mode = None
+    try:
+        hb = _fc_cached('HEARTBEAT', max_age=3.0)
+        mode = (hb.custom_mode if hb is not None else None)
+    except Exception:
+        pass
+    if (_ap_speed_sent is not None and abs(_ap_speed_sent[0] - speed_mps) < 0.05
+            and now - _ap_speed_sent[1] < 5.0 and mode == _ap_speed_sent[2]):
+        return
+    _mav_send(lambda m: m.mav.command_long_send(
+        m.target_system, m.target_component,
+        mavutil.mavlink.MAV_CMD_DO_CHANGE_SPEED, 0,
+        1, speed_mps, -1, 0, 0, 0, 0))
+    _ap_speed_sent = (speed_mps, now, mode)
 
 
 def set_velocity(vx, vy, vz):
@@ -2427,6 +2463,8 @@ def _switch_mode(mode, timeout=8, yield_to_pilot=False):
         _mav_send(lambda m: _request_mode(m, mode))
         if _wait_for_mode(mode, timeout=min(1.5, max(0.1, deadline - time.time())), quiet=True):
             print(f"Mode confirmed: {mode}" + (f" (after {attempts} requests)" if attempts > 1 else ""))
+            global _ap_speed_sent
+            _ap_speed_sent = None        # a mode change drops a DO_CHANGE_SPEED
             return True
     _log(f"Mode change to {mode} refused/unanswered after {attempts} requests over {timeout}s")
     for text in _drain_statustext(timeout=1.0, print_msgs=False) or []:
