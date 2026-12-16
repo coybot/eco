@@ -1,5 +1,10 @@
 """
-Plane SDK - High-level interface for ArduPlane (fixed-wing) via pymavlink
+Plane SDK - High-level interface for fixed-wing aircraft on ArduPlane or PX4, via pymavlink
+
+Every primitive works on both autopilots. Where they differ (launch, landing,
+loiter direction, geofence, wind), the PX4 path is a separate branch in the same
+function, and each says which PX4 mode, command or parameter it uses. The
+autopilot is whichever answered drone_sdk's connection (drone_sdk.autopilot_name()).
 
 Sibling to drone_sdk.py (ArduCopter). Fixed-wing flight is NOT a variant of the
 copter primitives — it cannot hover, cannot yaw-in-place, cannot "land" by cutting
@@ -32,13 +37,25 @@ import time
 import math
 from pymavlink import mavutil
 
+import drone_sdk as _sdk
 from drone_sdk import (  # noqa: F401 - re-exported for callers of this module
     _connect, _mav_send, _mav_recv, _mav_recv_any, _mav_command,
-    _mavlink_lock, _log, _clamp, _set_param, _drain_statustext,
+    _mavlink_lock, _log, _clamp, _set_param, _get_param, _drain_statustext,
     _wait_for_mode, _wait_for_disarm, _check_preflight_status,
     disconnect, is_armed, get_position, get_attitude, get_battery,
-    get_telemetry, get_flight_mode, goto, _rel_alt_m,
+    get_telemetry, get_flight_mode, goto, _rel_alt_m, autopilot_name,
 )
+try:
+    import px4_compat as _px4
+except ImportError:  # pragma: no cover - imported as part of a package
+    from . import px4_compat as _px4
+
+
+def _is_px4():
+    """True when the connected flight controller runs PX4 (connects if needed)."""
+    with _mavlink_lock:
+        _connect()
+    return _sdk._is_px4()
 
 # =============================================================================
 # SAFETY LAYER 2 (plane): airspeed/altitude limits
@@ -127,16 +144,24 @@ def _set_current_mission_item(seq=0):
         m.target_system, m.target_component, seq))
 
 
-def _set_mode(mode_name):
-    """Set flight mode by name, resolved against the connected FC's own mode map
-    (not the PLANE_MODES table above, which is diagnostic-only)."""
-    m = _connect()
-    mapping = m.mode_mapping()
-    if mapping is None or mode_name not in mapping:
-        _log(f"ERROR: mode '{mode_name}' not in FC's mode map ({mapping})")
+def _set_mode(mode_name, timeout=8):
+    """Set flight mode by its ArduPlane name, and wait until the FC's heartbeat
+    shows it. ArduPlane: resolved against the FC's own mode table (not the
+    PLANE_MODES table above, which is diagnostic-only). PX4: translated by
+    px4_compat (TAKEOFF -> AUTO.TAKEOFF, GUIDED/LOITER -> Hold, RTL -> Return...)."""
+    with _mavlink_lock:
+        m = _connect()
+    if not _sdk._is_px4():
+        hb = _sdk._fc_heartbeat
+        known = (_px4.ardupilot_mode_number(getattr(hb, 'type', None), mode_name) is not None
+                 if hb is not None else mode_name in (m.mode_mapping() or {}))
+        if not known:
+            _log(f"ERROR: mode '{mode_name}' not in FC's mode map ({m.mode_mapping()})")
+            return False
+    elif _px4.command_mode(mode_name, _sdk.vehicle_family() or _px4.FAMILY_PLANE) is None:
+        _log(f"ERROR: PX4 has no equivalent of mode '{mode_name}' on a fixed-wing")
         return False
-    _mav_send(lambda m: m.set_mode(mapping[mode_name]))
-    return _wait_for_mode(mode_name, timeout=5)
+    return _sdk._switch_mode(mode_name, timeout=timeout)
 
 
 # =============================================================================
@@ -155,7 +180,21 @@ def configure_launch_detection(min_accel_mss=15.0, min_airspeed_mps=8.0,
 
     MUST be tuned per-airframe/launch-method (hand throw vs bungee) before a real
     flight — these are reasonable starting points, not verified for this X8 build.
+
+    PX4: FW_LAUN_DETCN_ON=1 and FW_LAUN_AC_THLD=min_accel_mss (LAUN_ALL_ON /
+    LAUN_CAT_A before v1.15). PX4 detects a launch by acceleration only, so
+    min_airspeed_mps has no PX4 equivalent, and its takeoff throttle is
+    FW_THR_MAX, which this leaves alone.
     """
+    if _is_px4():
+        for names in _px4.PX4_LAUNCH_PARAMS:
+            if _get_param(names['on']) is None:
+                continue
+            ok = _set_param(names['on'], 1)
+            ok &= _set_param(names['accel'], min_accel_mss)
+            return ok
+        _log("ERROR: this PX4 has no launch-detection parameters (FW_LAUN_* / LAUN_*)")
+        return False
     ok = True
     ok &= _set_param('TKOFF_THR_MINACC', min_accel_mss)
     ok &= _set_param('TKOFF_THR_MINSPD', min_airspeed_mps)
@@ -194,6 +233,8 @@ def hand_launch(altitude_m, pitch_deg=15.0, loiter_distance_m=200.0,
     (caller should treat False as an abort — do not proceed to further commands).
     """
     altitude_m = _clamp(altitude_m, MIN_ALTITUDE, MAX_ALTITUDE, "altitude")
+    if _is_px4():
+        return _px4_hand_launch(altitude_m, pitch_deg, launch_timeout_s, climb_timeout_s)
     _log(f"Configuring TAKEOFF mode (climb to {altitude_m}m, "
          f"loiter {loiter_distance_m}m out, pitch {pitch_deg} deg)...")
 
@@ -265,6 +306,75 @@ def hand_launch(altitude_m, pitch_deg=15.0, loiter_distance_m=200.0,
     return False
 
 
+def _px4_hand_launch(altitude_m, pitch_deg, launch_timeout_s, climb_timeout_s):
+    """PX4 fixed-wing launch: MAV_CMD_NAV_TAKEOFF puts it in AUTO.TAKEOFF, which
+    with launch detection on (configure_launch_detection) holds the motor until
+    the throw, climbs to the takeoff altitude (AMSL, here home + altitude_m) and
+    then circles there in Hold. Without launch detection PX4 does a runway takeoff
+    if RWTO_TKOFF is set, else runs the motor at once.
+
+    PX4 disarms an armed aircraft that has not taken off within COM_DISARM_PRFLT
+    seconds (default 10), throw or no throw: that, not launch_timeout_s, is the
+    real window for the throw. Reported, and a disarm while waiting ends the
+    launch (it is never re-armed here: someone is holding the aircraft)."""
+    home_amsl = _sdk._px4_amsl(0.0)
+    target_amsl = home_amsl + altitude_m
+    window = _get_param('COM_DISARM_PRFLT')
+    _log(f"PX4 takeoff: climb to {altitude_m:g} m above home ({target_amsl:.1f} m AMSL)"
+         + (f"; PX4 disarms if not launched within {window:g} s of arming" if window and window > 0 else ""))
+    ok, issues = _check_preflight_status()
+    if not ok:
+        for issue in issues:
+            _log(f"  WARNING: {issue}")
+    # Arm in Hold (PX4 refuses to arm in some modes), then take off.
+    if not is_armed():
+        if not _set_mode('GUIDED'):
+            _log("ERROR: could not put PX4 in Hold to arm")
+            return False
+        ack_ok, result = _mav_command(
+            lambda m: m.mav.command_long_send(
+                m.target_system, m.target_component,
+                mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0, 1, 0, 0, 0, 0, 0, 0), 400)
+        if not ack_ok:
+            _log(f"Arm failed! (result={result})")
+            _drain_statustext()
+            return False
+    nan = float('nan')
+    ack_ok, result = _mav_command(
+        lambda m: m.mav.command_long_send(
+            m.target_system, m.target_component, mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0,
+            float(pitch_deg), 0, 0, nan, nan, nan, float(target_amsl)), 22)
+    if not ack_ok:
+        _log(f"ERROR: PX4 refused the takeoff (result={result})")
+        _drain_statustext()
+        return False
+    if not _wait_for_mode('TAKEOFF', timeout=5):
+        _log("WARNING: PX4 did not show Takeoff mode")
+    _log("Armed in Takeoff - waiting for launch (throw the aircraft now)...")
+    t0 = time.time()
+    while time.time() - t0 < launch_timeout_s:
+        msg = _mav_recv('GLOBAL_POSITION_INT', timeout=0.5)
+        if msg and msg.alt / 1000.0 - home_amsl > 1.5:
+            break
+        if not is_armed():
+            _log("ERROR: PX4 disarmed before the launch (COM_DISARM_PRFLT): arm again and throw sooner")
+            return False
+    else:
+        _log("ERROR: no climb detected within launch_timeout_s - launch not registered "
+             "(check FW_LAUN_DETCN_ON / FW_LAUN_AC_THLD and that the aircraft was thrown)")
+        return False
+    _log(f"Launch detected, climbing to {altitude_m}m...")
+    t0 = time.time()
+    while time.time() - t0 < climb_timeout_s:
+        # AMSL, not relative_alt: PX4 moves its home altitude in flight.
+        msg = _mav_recv('GLOBAL_POSITION_INT', timeout=0.5)
+        if msg and msg.alt / 1000.0 - home_amsl >= altitude_m * 0.95:
+            _log(f"Reached {altitude_m}m")
+            return True
+    _log("WARNING: climb timeout before reaching target altitude")
+    return False
+
+
 # =============================================================================
 # Orbit (circle a point) — a fixed-wing cannot loiter via a single "hold here"
 # command the way a copter can; it flies a continuous circle of a set radius.
@@ -287,6 +397,8 @@ def orbit(lat, lon, radius_m=DEFAULT_LOITER_RADIUS, alt_m=None, clockwise=True):
     alt_m: relative altitude to hold; if None, holds current altitude.
     """
     radius_m = max(radius_m, MIN_LOITER_RADIUS)
+    if _is_px4():
+        return _px4_orbit(lat, lon, radius_m, alt_m, clockwise)
     signed_radius = radius_m if clockwise else -radius_m
     if not _set_param('WP_LOITER_RAD', signed_radius):
         _log("WARNING: WP_LOITER_RAD not ACKed — loiter radius may not be set correctly")
@@ -299,6 +411,26 @@ def orbit(lat, lon, radius_m=DEFAULT_LOITER_RADIUS, alt_m=None, clockwise=True):
         _, _, alt_m = get_position()
     alt_m = _clamp(alt_m, MIN_ALTITUDE, MAX_ALTITUDE, "altitude")
     goto(lat, lon, alt_m, max_alt=MAX_ALTITUDE)
+    _log(f"Orbiting ({lat}, {lon}) radius={radius_m}m alt={alt_m}m "
+         f"({'CW' if clockwise else 'CCW'})")
+    return True
+
+
+def _px4_orbit(lat, lon, radius_m, alt_m, clockwise):
+    """PX4: MAV_CMD_DO_ORBIT, which sets the circle's centre, radius and direction
+    in one command (a fixed-wing flies it in Hold). If this PX4 refuses it, a
+    DO_REPOSITION with the radius (its direction is then NAV_LOITER_RAD's)."""
+    if alt_m is None:
+        _, _, alt_m = get_position()
+    alt_m = _clamp(alt_m, MIN_ALTITUDE, MAX_ALTITUDE, "altitude")
+    amsl = _sdk._px4_amsl(alt_m)
+    ack_ok, result = _mav_command(
+        lambda m: _px4.send_orbit(m, lat, lon, amsl, radius_m, clockwise),
+        _px4.MAV_CMD_DO_ORBIT)
+    if not ack_ok:
+        _log(f"PX4 refused DO_ORBIT (result={result}); repositioning with the radius instead")
+        _set_param('NAV_LOITER_RAD', radius_m)
+        _mav_send(lambda m: _px4.send_reposition(m, lat, lon, amsl, radius_m=radius_m))
     _log(f"Orbiting ({lat}, {lon}) radius={radius_m}m alt={alt_m}m "
          f"({'CW' if clockwise else 'CCW'})")
     return True
@@ -371,25 +503,37 @@ def land(approach_lat, approach_lon, heading_deg, alt_m=0.0, glide_start_alt_m=3
         needed longer — so this is set with real margin above the observed
         range rather than tuned to the minimum that happened to pass once.
     """
+    if _is_px4():
+        return _px4_land(approach_lat, approach_lon, heading_deg, alt_m,
+                         glide_start_alt_m, disarm_timeout_s)
     frame = mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT
-    # Back the DO_LAND_START/approach point off along the reciprocal of heading_deg
-    # so there's a real glide slope, not an instantaneous altitude drop at the
-    # landing point itself. ~1 degree latitude ~= 111,320m; good enough locally.
-    back_off_m = 150.0
-    brg_rad = math.radians((heading_deg + 180.0) % 360.0)
-    dlat = (back_off_m * math.cos(brg_rad)) / 111320.0
-    dlon = (back_off_m * math.sin(brg_rad)) / (111320.0 * math.cos(math.radians(approach_lat)))
-    start_lat, start_lon = approach_lat + dlat, approach_lon + dlon
+    # The approach point sits back along the reciprocal of heading_deg, so the
+    # aircraft is lined up and on a glide slope before NAV_LAND (30 m over
+    # 250 m is ~7 deg), not diving at the landing point from wherever it was.
+    back_off_m = 250.0
+    start_lat, start_lon = _offset_point(approach_lat, approach_lon,
+                                         (heading_deg + 180.0) % 360.0, back_off_m)
+    here = get_position()
+    home_lat, home_lon = (here[0], here[1]) if here else (approach_lat, approach_lon)
 
+    # ArduPilot keeps item 0 for home and overwrites whatever is sent there:
+    # with DO_LAND_START at 0, the approach point was lost, AUTO began at the
+    # NAV_LAND, and SITL touched down 110-230 m from the point.
     items = [
         {
+            'frame': mavutil.mavlink.MAV_FRAME_GLOBAL, 'command': mavutil.mavlink.MAV_CMD_NAV_WAYPOINT,
+            'x': int(home_lat * 1e7), 'y': int(home_lon * 1e7), 'z': 0,
+        },
+        {
             'frame': frame, 'command': mavutil.mavlink.MAV_CMD_DO_LAND_START,
-            'current': 1, 'autocontinue': 1,
+            'x': int(start_lat * 1e7), 'y': int(start_lon * 1e7), 'z': glide_start_alt_m,
+        },
+        {
+            'frame': frame, 'command': mavutil.mavlink.MAV_CMD_NAV_WAYPOINT,
             'x': int(start_lat * 1e7), 'y': int(start_lon * 1e7), 'z': glide_start_alt_m,
         },
         {
             'frame': frame, 'command': mavutil.mavlink.MAV_CMD_NAV_LAND,
-            'current': 0, 'autocontinue': 1,
             'param4': heading_deg,
             'x': int(approach_lat * 1e7), 'y': int(approach_lon * 1e7), 'z': alt_m,
         },
@@ -398,7 +542,7 @@ def land(approach_lat, approach_lon, heading_deg, alt_m=0.0, glide_start_alt_m=3
     if not _upload_mission(items):
         _log("ERROR: landing mission upload not accepted")
         return False
-    _set_current_mission_item(0)
+    _set_current_mission_item(1)
 
     if not _set_mode('AUTO'):
         _log("ERROR: failed to enter AUTO mode for landing")
@@ -408,13 +552,64 @@ def land(approach_lat, approach_lon, heading_deg, alt_m=0.0, glide_start_alt_m=3
     return _wait_for_disarm(timeout=disarm_timeout_s)
 
 
+def _offset_point(lat, lon, bearing_deg, dist_m):
+    brg = math.radians(bearing_deg % 360.0)
+    dlat = dist_m * math.cos(brg) / 111320.0
+    dlon = dist_m * math.sin(brg) / (111320.0 * math.cos(math.radians(lat)))
+    return lat + dlat, lon + dlon
+
+
+def _px4_land(approach_lat, approach_lon, heading_deg, alt_m, glide_start_alt_m,
+              disarm_timeout_s):
+    """PX4 fixed-wing landing: a mission of DO_LAND_START, the start of the final
+    approach (a waypoint behind the touchdown point at glide_start_alt_m) and
+    NAV_LAND, flown in AUTO.MISSION. PX4's mission check rejects an approach
+    steeper than FW_LND_ANG, so the approach starts far enough back for it.
+    Unlike ArduPilot, PX4 has no home slot at mission item 0."""
+    frame = mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT
+    land_ang = _get_param('FW_LND_ANG') or 5.0
+    back_off_m = _px4.fixedwing_land_backoff_m(glide_start_alt_m - alt_m, land_ang)
+    start_lat, start_lon = _offset_point(approach_lat, approach_lon, heading_deg + 180.0, back_off_m)
+    items = [
+        # PX4 takes DO_ items only in MAV_FRAME_MISSION ("IGN MISSION_ITEM: Invalid
+        # item" for a global frame), and its DO_LAND_START carries no position.
+        {'frame': mavutil.mavlink.MAV_FRAME_MISSION,
+         'command': mavutil.mavlink.MAV_CMD_DO_LAND_START, 'current': 1},
+        {'frame': frame, 'command': mavutil.mavlink.MAV_CMD_NAV_WAYPOINT,
+         'x': int(start_lat * 1e7), 'y': int(start_lon * 1e7), 'z': glide_start_alt_m},
+        {'frame': frame, 'command': mavutil.mavlink.MAV_CMD_NAV_LAND,
+         'param4': float('nan'),
+         'x': int(approach_lat * 1e7), 'y': int(approach_lon * 1e7), 'z': alt_m},
+    ]
+    _log(f"Uploading PX4 landing approach (heading {heading_deg} deg, final approach "
+         f"from {back_off_m:.0f} m back at {glide_start_alt_m:g} m, FW_LND_ANG {land_ang:g} deg)...")
+    if not _upload_mission(items):
+        _log("ERROR: landing mission upload not accepted")
+        _drain_statustext()
+        return False
+    _set_current_mission_item(0)
+    if not _set_mode('AUTO'):
+        _log("ERROR: failed to enter Mission mode for landing")
+        return False
+    _log("Landing approach commanded - waiting for touchdown/disarm...")
+    return _wait_for_disarm(timeout=disarm_timeout_s)
+
+
 def rtl(wait_for_loiter_s=10):
     """Return-to-launch. Sets RTL mode; ArduPlane loiters at the home point at
     RTL_ALTITUDE by default (does NOT auto-land unless RTL_AUTOLAND is
     configured on this specific airframe/firmware — verify before relying on
     it to land itself). Use land() explicitly afterward for a controlled
     approach, per the plan's "come back == RTL, landing is separate" design.
+
+    PX4: AUTO.RTL, with RTL_LAND_DELAY set to -1 first so it circles over home
+    at RTL_DESCEND_ALT instead of landing there (its default lands); RTL_TYPE is
+    left alone, so a mission that has a landing may be flown home through it.
     """
+    if _is_px4():
+        delay = _get_param('RTL_LAND_DELAY')
+        if delay is not None and delay >= 0 and not _set_param('RTL_LAND_DELAY', -1):
+            _log("WARNING: RTL_LAND_DELAY not set: PX4 may land at home on its own")
     if not _set_mode('RTL'):
         _log("ERROR: failed to enter RTL mode")
         return False
@@ -433,6 +628,10 @@ def get_wind_estimate(timeout=2.0):
     (HardwareBackend.land()) must NOT fabricate a heading in that case; a
     genuinely unknown wind means a genuinely unknown safe landing direction.
     """
+    if _is_px4():
+        # PX4 sends the common WIND_COV (a velocity: where the air goes).
+        msg = _mav_recv('WIND_COV', timeout=timeout)
+        return _px4.wind_from_cov(msg) if msg is not None else None
     msg = _mav_recv('WIND', timeout=timeout)
     if msg is None:
         return None
@@ -473,6 +672,8 @@ def configure_safety_envelope(fence_radius_m, fence_max_alt_m, min_alt_floor_m,
     once. AUTOENABLE=3 (ONLY_WHEN_ARMED) is used rather than the older
     AUTOENABLE=1 (ON_TAKEOFF), which ArduPilot's own source flags for removal.
     """
+    if _is_px4():
+        return _px4_safety_envelope(fence_radius_m, fence_max_alt_m, min_alt_floor_m, action)
     action_map = {'REPORT': 0, 'RTL': 1, 'RTL_OR_LAND': 4}
     AUTOENABLE_ONLY_WHEN_ARMED = 3
     ok = True
@@ -486,4 +687,23 @@ def configure_safety_envelope(fence_radius_m, fence_max_alt_m, min_alt_floor_m,
         _log("WARNING: one or more geofence parameters not ACKed — do not fly "
              "until this is resolved (silent no-ack here means the fence may "
              "not be enforced)")
+    return ok
+
+
+def _px4_safety_envelope(fence_radius_m, fence_max_alt_m, min_alt_floor_m, action):
+    """PX4's geofence: GF_MAX_HOR_DIST (a circle round home), GF_MAX_VER_DIST
+    (height above home) and GF_ACTION (RTL -> Return). PX4 has NO minimum-altitude
+    fence, so the floor is not enforced by the flight controller: this says so and
+    returns False when one is asked for, rather than pretend."""
+    ok = True
+    ok &= _set_param('GF_MAX_HOR_DIST', fence_radius_m)
+    ok &= _set_param('GF_MAX_VER_DIST', fence_max_alt_m)
+    ok &= _set_param('GF_ACTION', _px4.PX4_GF_ACTION.get(action, 3))
+    if not ok:
+        _log("WARNING: one or more PX4 geofence parameters not set - do not fly "
+             "until this is resolved")
+    if min_alt_floor_m and min_alt_floor_m > 0:
+        _log(f"WARNING: PX4 has no minimum-altitude fence: the {min_alt_floor_m:g} m floor "
+             "is NOT enforced by the flight controller")
+        return False
     return ok

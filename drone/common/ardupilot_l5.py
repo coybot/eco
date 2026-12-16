@@ -1,8 +1,13 @@
-"""ArduPilot adapters for the on-device L5 runtime (``onboard_l5``).
+"""ArduPilot and PX4 adapters for the on-device L5 runtime (``onboard_l5``).
 
-Implements the telemetry, sensor and actuator provider Protocols against an
-ArduCopter quadcopter or an ArduRover rover, so ``OnboardL5Runtime`` can fly the
-real vehicles with the sim-validated controller.
+Implements the telemetry, sensor and actuator provider Protocols against a
+quadcopter or a rover on ArduPilot (ArduCopter / ArduRover) or PX4, so
+``OnboardL5Runtime`` can fly the real vehicles with the sim-validated controller.
+The module keeps its historical name.
+
+PX4 differences: velocity setpoints go through Offboard (drone_sdk's setpoint
+streamer, px4_velocity_ned) instead of a GUIDED target, and estimator health
+comes from the common ESTIMATOR_STATUS instead of ArduPilot's EKF_STATUS_REPORT.
 
 **One MAVLink connection.** The flight controller's serial port is exclusive and
 ``drone_sdk`` already owns it, so nothing here opens a connection. Everything goes
@@ -51,6 +56,7 @@ logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- MAVLink constants
 MAV_AUTOPILOT_ARDUPILOTMEGA = 3
+MAV_AUTOPILOT_PX4 = 12
 MAV_MODE_FLAG_SAFETY_ARMED = 128
 MAV_MODE_FLAG_CUSTOM_MODE_ENABLED = 1
 MAV_FRAME_BODY_OFFSET_NED = 9
@@ -60,6 +66,7 @@ MSG_ATTITUDE = 30
 MSG_LOCAL_POSITION_NED = 32
 MSG_GLOBAL_POSITION_INT = 33
 MSG_EKF_STATUS_REPORT = 193
+MSG_ESTIMATOR_STATUS = 230
 
 # MAV_TYPE values each controller kinematics may command. Anything else (a plane,
 # a PX4 board, an ADS-B receiver's heartbeat) is not the vehicle this was built for.
@@ -81,6 +88,12 @@ EKF_POS_HORIZ_ABS = 16
 EKF_CONST_POS_MODE = 128
 EKF_UNINITIALIZED = 1024
 EKF_GPS_GLITCH = 32768
+# ESTIMATOR_STATUS.flags (common ESTIMATOR_STATUS_FLAGS): the same bits as ArduPilot's
+# up to 512; 1024 is GPS_GLITCH here (UNINITIALIZED there).
+EST_GPS_GLITCH = 1024
+# PX4 custom_mode main mode Offboard; Hold is AUTO (4) / LOITER (3).
+_PX4_OFFBOARD_MAIN = 6
+_PX4_HOLD = (4, 3)
 
 # Below the smart layer's 0.4 gate and team_runtime's CONF_RTL (0.30): an EKF whose
 # health we cannot see is treated as one that is struggling, not as a healthy one.
@@ -132,6 +145,23 @@ def ekf_confidence(ekf) -> float:
     return float(conf)
 
 
+def estimator_confidence(est) -> float:
+    """As ekf_confidence, from the common ESTIMATOR_STATUS (what PX4 sends): its
+    test ratios mean the same (<= 0.5 good, 1.0 failing its innovation check)."""
+    if est is None:
+        return EKF_UNKNOWN_CONF
+    flags = int(getattr(est, "flags", 0))
+    if flags & EKF_CONST_POS_MODE or not flags & (EKF_POS_HORIZ_REL | EKF_POS_HORIZ_ABS):
+        return 0.0
+    worst = max(float(getattr(est, "vel_ratio", 0.0)), float(getattr(est, "pos_horiz_ratio", 0.0)))
+    if not math.isfinite(worst):
+        return EKF_UNKNOWN_CONF
+    conf = 1.0 if worst <= 0.5 else max(0.0, (1.0 - worst) / 0.5)
+    if flags & EST_GPS_GLITCH or not flags & EKF_VELOCITY_HORIZ:
+        conf = min(conf, EKF_UNKNOWN_CONF)
+    return float(conf)
+
+
 class TelemetryUnavailable(RuntimeError):
     """The flight controller has not sent a fresh enough pose to fly on."""
 
@@ -178,7 +208,8 @@ class ArduPilotTelemetry:
         self._last_stream_request = now
         fast_us = int(1e6 / max(self.stream_hz, 0.5))
         rates = ((MSG_LOCAL_POSITION_NED, fast_us), (MSG_ATTITUDE, fast_us),
-                 (MSG_GLOBAL_POSITION_INT, fast_us), (MSG_EKF_STATUS_REPORT, 500000))
+                 (MSG_GLOBAL_POSITION_INT, fast_us), (MSG_EKF_STATUS_REPORT, 500000),
+                 (MSG_ESTIMATOR_STATUS, 500000))   # PX4's estimator health
 
         def send(m):
             for msg_id, interval_us in rates:
@@ -238,7 +269,10 @@ class ArduPilotTelemetry:
         d = float(lp.z) + float(lp.vz) * dt
         north_of_home = (gp.lat / 1e7 - home_lat) * _M_PER_DEG_LAT
         east_of_home = (gp.lon / 1e7 - home_lon) * _M_PER_DEG_LAT * math.cos(math.radians(home_lat))
-        up_of_home = gp.relative_alt / 1000.0
+        # drone_sdk's height above the takeoff ground, not relative_alt: PX4 moves
+        # its home altitude by ~1 m in flight.
+        rel_alt = getattr(self.sdk, "_rel_alt_m", None)
+        up_of_home = float(rel_alt(gp)) if callable(rel_alt) else gp.relative_alt / 1000.0
         self._origin = (n - north_of_home, e - east_of_home, d + up_of_home)
         logger.info(f"Takeoff point in the EKF frame: N {self._origin[0]:.2f} m, "
                     f"E {self._origin[1]:.2f} m, D {self._origin[2]:.2f} m")
@@ -260,7 +294,9 @@ class ArduPilotTelemetry:
         n0, e0, d0 = origin
         pos = np.array([float(lp.y) - e0, float(lp.x) - n0, -(float(lp.z) - d0)], dtype=np.float32)
         vel = np.array([float(lp.vy), float(lp.vx), -float(lp.vz)], dtype=np.float32)
-        conf = ekf_confidence(self._cached("EKF_STATUS_REPORT", 3.0))
+        ekf = self._cached("EKF_STATUS_REPORT", 3.0)
+        conf = (ekf_confidence(ekf) if ekf is not None
+                else estimator_confidence(self._cached("ESTIMATOR_STATUS", 3.0)))
         sensor_ok = True
         if self.sensor_health is not None:
             try:
@@ -292,9 +328,13 @@ class ArduPilotActuator:
     ArduRover takes velocity + yaw_rate as "speed and turn rate".
 
     Refuses (sends nothing, returns False, sets ``last_refusal``) unless the
-    autopilot's own fresh heartbeat says: ArduPilot, the system id this was built
-    against, a MAV_TYPE matching the controller's kinematics, armed, in GUIDED, and
-    the pilot has not taken control from the transmitter. Setpoints are clamped to
+    autopilot's own fresh heartbeat says: ArduPilot or PX4, the system id this was
+    built against, a MAV_TYPE matching the controller's kinematics, armed, in GUIDED
+    (PX4: Hold or Offboard), and the pilot has not taken control from the transmitter.
+
+    On PX4 the setpoints go through drone_sdk.px4_velocity_ned, which streams the
+    newest one in Offboard (PX4 needs an unbroken stream) and puts the vehicle back
+    in Hold OFFBOARD_HOLD_S after the last: the same ~3 s as ArduCopter's timeout. Setpoints are clamped to
     the vehicle class's and drone_sdk's speed limits, and a quad's climb/descent is
     stopped at the altitude limits.
 
@@ -345,8 +385,9 @@ class ArduPilotActuator:
             hb = None
         if hb is None:
             return False, "no fresh autopilot heartbeat"
-        if int(hb.autopilot) != MAV_AUTOPILOT_ARDUPILOTMEGA:
-            return False, f"autopilot {hb.autopilot} is not ArduPilot"
+        autopilot = int(hb.autopilot)
+        if autopilot not in (MAV_AUTOPILOT_ARDUPILOTMEGA, MAV_AUTOPILOT_PX4):
+            return False, f"autopilot {hb.autopilot} is neither ArduPilot nor PX4"
         src = hb.get_srcSystem() if hasattr(hb, "get_srcSystem") else self.expected_sysid
         if int(src) != self.expected_sysid:
             return False, f"heartbeat is from system {src}, built for {self.expected_sysid}"
@@ -354,10 +395,22 @@ class ArduPilotActuator:
             return False, f"MAV_TYPE {hb.type} is not a {self.vclass.name}"
         if not int(hb.base_mode) & MAV_MODE_FLAG_SAFETY_ARMED:
             return False, "not armed"
+        if autopilot == MAV_AUTOPILOT_PX4:
+            main, sub = (int(hb.custom_mode) >> 16) & 0xFF, (int(hb.custom_mode) >> 24) & 0xFF
+            if main != _PX4_OFFBOARD_MAIN and (main, sub) != _PX4_HOLD:
+                return False, f"not in Hold or Offboard (PX4 mode {main}.{sub})"
+            return True, ""
         if not (int(hb.base_mode) & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
                 and int(hb.custom_mode) == self._guided):
             return False, f"not in GUIDED (custom_mode {hb.custom_mode})"
         return True, ""
+
+    def _is_px4(self) -> bool:
+        try:
+            hb = self.sdk._fc_cached("HEARTBEAT", max_age=self.HEARTBEAT_MAX_AGE_S)
+        except TypeError:
+            hb = None
+        return hb is not None and int(hb.autopilot) == MAV_AUTOPILOT_PX4
 
     def _refuse(self, why: str) -> bool:
         self.last_refusal = why
@@ -366,7 +419,14 @@ class ArduPilotActuator:
             self._told = why
         return False
 
-    def _send_setpoint(self, vx: float, vy: float, vz: float, yaw_rate: float) -> None:
+    def _send_setpoint(self, vx: float, vy: float, vz: float, yaw_rate: float) -> bool:
+        if self._is_px4():
+            # Body (fwd, right, down) -> Offboard stream in the local frame.
+            if not self.sdk.px4_velocity_body(vx, vy, vz, yaw_rate):
+                return False
+            self.last_setpoint = (vx, vy, vz, yaw_rate)
+            return True
+
         def send(m):
             m.mav.set_position_target_local_ned_send(
                 0, m.target_system, m.target_component,
@@ -374,6 +434,7 @@ class ArduPilotActuator:
                 0, 0, 0, vx, vy, vz, 0, 0, 0, 0, yaw_rate)
         self.sdk._mav_send(send)
         self.last_setpoint = (vx, vy, vz, yaw_rate)
+        return True
 
     def send(self, action, vclass, dt: float) -> bool:
         if vclass.kinematics is not self.vclass.kinematics:
@@ -398,7 +459,8 @@ class ArduPilotActuator:
                 vup = 0.0
             vy, vz = -vleft, -vup
             rate = float(np.clip(a[3], -self.max_yaw_rate, self.max_yaw_rate))
-        self._send_setpoint(vx, vy, vz, -rate)
+        if not self._send_setpoint(vx, vy, vz, -rate):
+            return self._refuse("the PX4 Offboard setpoint was not accepted")
         self.last_refusal = None
         self._told = None
         return True
@@ -409,8 +471,7 @@ class ArduPilotActuator:
         ok, why = self.ready()
         if not ok and why not in ("not armed",):
             return self._refuse(why)
-        self._send_setpoint(0.0, 0.0, 0.0, 0.0)
-        return True
+        return self._send_setpoint(0.0, 0.0, 0.0, 0.0)
 
 
 # --------------------------------------------------------------------------- depth sensor

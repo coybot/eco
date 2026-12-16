@@ -181,13 +181,24 @@ def test_refuses_a_rover_action_on_a_quad_and_a_rover_actuator_on_a_quad():
     assert veh.setpoints == []
 
 
-def test_refuses_px4():
+def test_refuses_px4_outside_hold_and_offboard():
+    """A PX4 heartbeat is flown now, but only in Hold or Offboard: ArduCopter's
+    GUIDED number (4) means PX4 main mode 0 here, not ours to command."""
     veh = FakeArduPilot("quad")
     hb = veh._fc_cached("HEARTBEAT")
     hb.autopilot = 12
     veh._fc_cached = lambda t, max_age=1.5: hb
     act = ArduPilotActuator("quadcopter", sdk=veh, expected_sysid=1)
-    assert act.send(np.zeros(4), QUAD, 0.1) is False and "ArduPilot" in act.last_refusal
+    assert act.send(np.zeros(4), QUAD, 0.1) is False and "Hold or Offboard" in act.last_refusal
+
+
+def test_refuses_an_autopilot_that_is_neither():
+    veh = FakeArduPilot("quad")
+    hb = veh._fc_cached("HEARTBEAT")
+    hb.autopilot = 8
+    veh._fc_cached = lambda t, max_age=1.5: hb
+    act = ArduPilotActuator("quadcopter", sdk=veh, expected_sysid=1)
+    assert act.send(np.zeros(4), QUAD, 0.1) is False and "neither" in act.last_refusal
 
 
 def test_stop_sends_zero_velocity():

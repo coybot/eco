@@ -37,10 +37,12 @@ region: "us-east-2"
 serial_port: "/dev/ttyACM0"
 baud_rate: 115200
 
-# Vehicle type: "quadcopter" (default), "rover", or "fixedwing".
-# Set to "fixedwing" for an ArduPlane airframe (e.g. Skywalker X8) — this
-# selects plane_sdk + the ArduPlane-aware HardwareBackend + the fixedwing
-# VehicleClass instead of the default quadcopter path (daemon.py, backends.py).
+# Vehicle type: "quadcopter" (default), "rover", "fixedwing" or "vtol".
+# Every type flies on ArduPilot or PX4: the SDK reads which one from the flight
+# controller's heartbeat, so nothing here names the autopilot.
+#   "fixedwing" (e.g. Skywalker X8): plane_sdk + the fixedwing VehicleClass.
+#   "vtol" (QuadPlane, tiltrotor, PX4 standard VTOL): vtol_sdk, vertical takeoff
+#   and landing, wingborne cruise.
 # vehicle_type: "fixedwing"
 
 # Battery Monitoring (auto-configured on PX4/ArduPilot)

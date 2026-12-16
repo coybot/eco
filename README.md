@@ -102,6 +102,26 @@ ground or `land()` in flight.
 | Connection | USB serial, 115200 baud (use the `/dev/serial/by-id/` path) |
 | Cameras | OAK-D Lite, Intel RealSense D435i, USB V4L2 |
 
+## Vehicles and autopilots
+
+The daemon finds the autopilot (ArduPilot or PX4) and the vehicle family from the
+flight controller's HEARTBEAT. Set `vehicle_type` in `config.yaml` (`quadcopter`,
+`rover`, `fixedwing` or `vtol`): an ArduPlane QuadPlane reports itself as a fixed-wing,
+so a VTOL needs it.
+
+| Vehicle | ArduPilot | PX4 |
+|---------|-----------|-----|
+| Multicopter | ArduCopter: real aircraft and SITL | SITL (SIH) |
+| Rover | ArduRover: real rover and SITL | SITL (SIH, Ackermann) |
+| Fixed-wing (`plane_sdk`) | ArduPlane: SITL | SITL (SIH) |
+| VTOL (`vtol_sdk`) | ArduPlane QuadPlane: SITL | SITL (SIH, standard VTOL) |
+
+"SITL" means every step of the vehicle's scenario passed in simulation: takeoff or
+launch, velocity and position control, orbit, RTL, landing. It does not mean flown
+on that real vehicle. Mode names are ArduPilot's on both autopilots. On PX4, Hold
+and Offboard both read back as `GUIDED`. PX4 velocity commands run through
+Offboard, with a 10 Hz setpoint stream that ends in Hold.
+
 ## Safety
 
 Before any motor or flight test:

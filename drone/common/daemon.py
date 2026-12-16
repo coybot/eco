@@ -58,7 +58,7 @@ LOG_LEVEL = config.get('log_level', 'INFO')
 CONTROL_PLANE = config.get('control_plane', 'aws')
 GCS_CONFIG = config.get('gcs', {}) or {}
 
-# Vehicle type ('quadcopter' [default], 'rover', 'fixedwing') — drives which
+# Vehicle type ('quadcopter' [default], 'rover', 'fixedwing', 'vtol') — drives which
 # flight SDK / backend / VehicleClass the mission loop uses below. There is no
 # cloud-registry write path for this yet (see the fixed-wing autonomy plan) —
 # set explicitly in this drone's config.yaml until one exists.
@@ -1293,7 +1293,7 @@ def _abort_then(then):
         return True, ("Stopped the mission. " if stopped else "") + \
             f"The pilot has control from the transmitter ({pilot}), so coybot is not flying it."
     try:
-        flying = sdk.is_flying() if VEHICLE_TYPE not in ('fixedwing', 'rover') else None
+        flying = sdk.is_flying() if VEHICLE_TYPE not in ('fixedwing', 'vtol', 'rover') else None
     except Exception as e:
         # No flight controller: nothing can be flying. Say so plainly - on
         # thorin (no FC) a stop used to read "There was an issue: Stop failed".
@@ -1316,6 +1316,19 @@ def _abort_then(then):
         ok = bool(plane_sdk.rtl())
         return ok, prefix + ("Returning to launch (a fixed-wing cannot stop in the air)."
                              if ok else "RTL failed.")
+    if VEHICLE_TYPE == 'vtol':
+        # Hovering it can stop; wingborne it circles where it is.
+        import vtol_sdk
+        if not sdk.is_armed():
+            return True, prefix + "The aircraft is not flying."
+        if then == 'land':
+            ok = bool(vtol_sdk.land())
+            return ok, prefix + ("Landing vertically." if ok else "Landing failed.")
+        if then == 'return_home':
+            ok = bool(vtol_sdk.rtl())
+            return ok, prefix + ("Returning to launch." if ok else "RTL failed.")
+        ok = bool(vtol_sdk.hold())
+        return ok, prefix + ("Holding." if ok else "Could not hold.")
     if VEHICLE_TYPE == 'rover':
         ok = sdk._set_mode_confirmed('HOLD')
         return ok, prefix + ("Holding." if ok else "Could not switch to HOLD.")
@@ -1431,14 +1444,18 @@ def on_chat_command(topic, payload, **kwargs):
                         'mqtt_client': _mqtt_connection,
                         'conversation_id': conversation_id,
                     }
-                    if VEHICLE_TYPE == 'fixedwing':
+                    if VEHICLE_TYPE in ('fixedwing', 'vtol'):
                         from vehicle_class import get_class
                         from backends import HardwareBackend
                         try:
-                            import plane_sdk
+                            # A VTOL flies through vtol_sdk, which has plane_sdk's interface.
+                            if VEHICLE_TYPE == 'vtol':
+                                import vtol_sdk as plane_sdk
+                            else:
+                                import plane_sdk
                         except Exception as e:
-                            logger.error(f"plane_sdk unavailable ({e}) — "
-                                         f"fixedwing mission cannot fly")
+                            logger.error(f"{VEHICLE_TYPE} SDK unavailable ({e}) — "
+                                         f"{VEHICLE_TYPE} mission cannot fly")
                             raise
                         perception = None
                         try:
@@ -1448,10 +1465,10 @@ def on_chat_command(topic, payload, **kwargs):
                             logger.warning(f"PerceptionService unavailable: {e}")
                         loop_kwargs['backend'] = HardwareBackend(
                             perception=perception,
-                            vehicle_class='fixedwing',
+                            vehicle_class=VEHICLE_TYPE,
                             plane_sdk=plane_sdk,
                         )
-                        loop_kwargs['vehicle_class'] = get_class('fixedwing')
+                        loop_kwargs['vehicle_class'] = get_class(VEHICLE_TYPE)
 
                     # Create mission loop with MQTT client for communication
                     loop = MissionLoop(**loop_kwargs)

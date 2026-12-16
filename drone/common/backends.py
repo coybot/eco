@@ -195,7 +195,12 @@ class HardwareBackend:
         self._heading_hold_deg = None if yaw_deg is None else float(yaw_deg)
 
     def _is_fixedwing(self) -> bool:
-        return self._vehicle_class == "fixedwing" and self._plane is not None
+        """Flies through the plane-shaped SDK (plane_sdk, or vtol_sdk for a VTOL,
+        which has the same interface)."""
+        return self._vehicle_class in ("fixedwing", "vtol") and self._plane is not None
+
+    def _lands_vertically(self) -> bool:
+        return self._is_fixedwing() and not getattr(self._plane, "NEEDS_APPROACH_HEADING", True)
 
     def _fc_nav(self) -> bool:
         """Fly offsets through the flight controller instead of Nav2.
@@ -447,6 +452,14 @@ class HardwareBackend:
             return False
 
     def land(self, heading_deg: Optional[float] = None) -> bool:
+        if self._lands_vertically():
+            # A VTOL lands vertically: back over the launch point if known, no
+            # into-wind approach heading needed.
+            point = self._plane_origin_latlon or (None, None)
+            try:
+                return bool(self._plane.land(point[0], point[1], heading_deg))
+            except Exception:
+                return False
         if self._is_fixedwing():
             # A flying wing cannot cut throttle and drop straight down (no
             # copter LAND mode) — it needs a real approach point + an

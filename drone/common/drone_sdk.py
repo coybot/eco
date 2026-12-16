@@ -378,10 +378,33 @@ def _is_target_heartbeat(conn, msg):
 
 # Which autopilot answered (MAV_AUTOPILOT_*), set by _connect().
 _autopilot = None
+# What kind of vehicle it is: 'copter' | 'plane' | 'vtol' | 'rover' (px4_compat.vehicle_family),
+# from its heartbeat's MAV_TYPE, set by _connect(). Picks the PX4 mode table.
+_vehicle_family = None
 
 
 def _is_px4():
     return _autopilot == _px4.AUTOPILOT_PX4
+
+
+def vehicle_family():
+    """'copter', 'plane', 'vtol' or 'rover' (the connected vehicle's kind, from its
+    heartbeat), or None until the flight controller has answered."""
+    return _vehicle_family
+
+
+def _configured_vehicle_type():
+    try:
+        return _load_config().get('vehicle_type')
+    except Exception:
+        return None
+
+
+def _family_of(msg):
+    """The vehicle family of the vehicle sending this heartbeat."""
+    if _vehicle_family is not None and msg.get_srcSystem() == getattr(_master, 'target_system', None):
+        return _vehicle_family
+    return _px4.vehicle_family(getattr(msg, 'type', None), _configured_vehicle_type())
 
 
 def autopilot_name():
@@ -394,7 +417,10 @@ def autopilot_name():
 def _mode_string(msg):
     """The flight mode in drone_sdk's own (ArduPilot-style) vocabulary, for either autopilot."""
     if msg.autopilot == _px4.AUTOPILOT_PX4:
-        return _px4.px4_mode_name(msg.custom_mode)
+        return _px4.px4_mode_name(msg.custom_mode, _family_of(msg))
+    table = _px4.ardupilot_mode_map(getattr(msg, 'type', None))
+    if table and msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED:
+        return table.get(msg.custom_mode, f"MODE_{msg.custom_mode}")
     try:
         return mavutil.mode_string_v10(msg)
     except Exception:
@@ -406,7 +432,7 @@ def _connect():
     
     Raises ConnectionError if the flight controller is not detected.
     """
-    global _master, _autopilot
+    global _master, _autopilot, _vehicle_family
     # Note: caller must hold _mavlink_lock (RLock allows re-entry if needed)
     if _master is None:
         import os
@@ -463,6 +489,7 @@ def _connect():
                 f"Check that the flight controller is powered on and connected."
             )
         _autopilot = fc_heartbeat.autopilot
+        _vehicle_family = _px4.vehicle_family(getattr(fc_heartbeat, 'type', None), _configured_vehicle_type())
         _install_tx_lock(_master)
         _master.target_system = fc_heartbeat.get_srcSystem()
         _master.target_component = fc_heartbeat.get_srcComponent()
@@ -470,13 +497,14 @@ def _connect():
         if hooks is not None and _on_message not in hooks:
             hooks.append(_on_message)
         print(f"Connected to {'PX4' if _autopilot == _px4.AUTOPILOT_PX4 else 'ArduPilot'} flight controller "
-              f"(system {_master.target_system}, comp {_master.target_component})")
+              f"({_vehicle_family}, MAV_TYPE {getattr(fc_heartbeat, 'type', '?')}; "
+              f"system {_master.target_system}, comp {_master.target_component})")
     return _master
 
 
 def disconnect():
     """Close MAVLink connection and reset state. Thread-safe."""
-    global _master, _autopilot
+    global _master, _autopilot, _vehicle_family
     with _mavlink_lock:
         if _master is not None:
             try:
@@ -491,6 +519,7 @@ def disconnect():
                 pass
             _master = None
             _autopilot = None
+            _vehicle_family = None
             print("MAVLink connection closed")
 
 
@@ -563,7 +592,7 @@ def _wait_for_mode(target_mode, timeout=5, quiet=False):
         if msg:
             try:
                 current = _mode_string(msg)
-                target_mode = _px4.expected_mode(msg.autopilot, target_mode)
+                target_mode = _px4.expected_mode(msg.autopilot, target_mode, _family_of(msg))
                 if current == target_mode:
                     if not quiet:
                         print(f"Mode confirmed: {current}")
@@ -1207,6 +1236,12 @@ def _send_position_target(lat, lon, alt_rel_m, yaw_deg=None):
         else:
             _mav_send(lambda m: _px4.send_reposition(m, lat, lon, amsl, yaw_rad))
         return
+    if _vehicle_family in (_px4.FAMILY_PLANE, _px4.FAMILY_VTOL):
+        # ArduPlane GUIDED reads only the altitude of a position target: a
+        # plane told to goto() or orbit() somewhere stayed where it was.
+        _mav_send(lambda m: _px4.send_reposition(
+            m, lat, lon, alt_rel_m, frame=_px4.MAV_FRAME_GLOBAL_RELATIVE_ALT))
+        return
     # Bits set = fields ignored: velocity, acceleration, yaw rate, and yaw
     # unless one was asked for (bit 10).
     mask = 0b0000101111111000 if yaw_rad is not None else 0b0000111111111000
@@ -1232,11 +1267,8 @@ def set_velocity(vx, vy, vz):
     vz = _clamp(vz, -MAX_VELOCITY, MAX_VELOCITY, "vz")
     _connect_locked()
     if _is_px4():
-        # PX4 only follows velocity setpoints in Offboard mode, which needs a
-        # setpoint stream held above 2 Hz; a single message is ignored and the
-        # failsafe fires. Not implemented rather than silently doing nothing.
-        _log("VELOCITY not supported on PX4 (needs an Offboard setpoint stream): use goto()")
-        return False
+        print(f"Setting velocity (PX4 Offboard): vx={vx}, vy={vy}, vz={vz}")
+        return px4_velocity_body(vx, vy, vz)
     print(f"Setting velocity: vx={vx}, vy={vy}, vz={vz}")
     _mav_send(lambda m: m.mav.set_position_target_local_ned_send(
         0, 1, 1,
@@ -1244,6 +1276,117 @@ def set_velocity(vx, vy, vz):
         0b0000111111000111,
         0, 0, 0, vx, vy, vz, 0, 0, 0, 0, 0
     ))
+
+
+# --------------------------------------------------------------------------- PX4 Offboard
+# PX4 follows velocity setpoints only in Offboard, which it grants once a setpoint
+# stream is running and leaves (failsafe) when the stream stops for COM_OF_LOSS_T.
+# ArduPilot takes one GUIDED velocity target and holds it ~3 s. The streamer below
+# gives PX4 the same contract: each call holds its velocity for OFFBOARD_HOLD_S,
+# resent at OFFBOARD_HZ, then the vehicle is put back in Hold (GUIDED).
+OFFBOARD_HOLD_S = 3.0
+OFFBOARD_HZ = 10.0
+_offboard_lock = threading.Lock()
+_offboard_sp = None          # (vn, ve, vd, yaw_rate) local NED
+_offboard_until = 0.0
+_offboard_thread = None
+# SET_POSITION_TARGET_LOCAL_NED type_mask: velocity + yaw rate (position,
+# acceleration and yaw ignored).
+_OFFBOARD_VEL_MASK = 0b0000_0101_1100_0111
+
+
+def _send_local_velocity(m, vn, ve, vd, yaw_rate):
+    m.mav.set_position_target_local_ned_send(
+        0, m.target_system, m.target_component,
+        mavutil.mavlink.MAV_FRAME_LOCAL_NED, _OFFBOARD_VEL_MASK,
+        0, 0, 0, vn, ve, vd, 0, 0, 0, 0, yaw_rate)
+
+
+def _offboard_loop():
+    global _offboard_thread, _offboard_sp
+    period = 1.0 / OFFBOARD_HZ
+    asked = 0.0
+    sent = 0
+    granted = False
+    started = time.time()
+    while True:
+        with _offboard_lock:
+            sp, until = _offboard_sp, _offboard_until
+            now = time.time()
+            if sp is None or now >= until or _pilot_control is not None:
+                # Ends here, under the lock, so a call that arrives after this
+                # starts a new streamer instead of feeding a dying one.
+                _offboard_thread = None
+                _offboard_sp = None
+                break
+        try:
+            _mav_send(lambda m: _send_local_velocity(m, *sp))
+            sent += 1
+            # Nothing else may be reading the link (a script that only sleeps
+            # while it flies): read it here too, or the HEARTBEAT below is stale.
+            _pump(period / 2)
+            hb = _fc_cached('HEARTBEAT', max_age=1.5)
+            if hb is not None and _px4.px4_is_offboard(hb.custom_mode):
+                granted = True
+            elif hb is not None and now - asked > 1.0 and sent >= 3:
+                # Granted only once setpoints are flowing: ask again until it shows.
+                _pilot_watch.requested('GUIDED', now)   # Offboard shows as GUIDED
+                _mav_send(_px4.send_offboard_mode)
+                asked = now
+        except Exception as e:
+            _log(f"Offboard setpoint failed: {e}")
+            with _offboard_lock:
+                _offboard_thread = None
+                _offboard_sp = None
+            return
+        time.sleep(period / 2)
+    _log(f"Offboard stream over: {sent} setpoints in {time.time() - started:.1f} s, "
+         f"Offboard {'granted' if granted else 'NEVER granted'}")
+    # Stream over: stop and hold where it is, rather than let PX4's Offboard-loss
+    # failsafe decide. Skipped if a new stream has already started.
+    try:
+        _pump(0.1)
+        hb = _fc_cached('HEARTBEAT', max_age=1.5)
+        with _offboard_lock:
+            restarted = _offboard_thread is not None
+        if (not restarted and _pilot_control is None and hb is not None
+                and _px4.px4_is_offboard(hb.custom_mode)):
+            _mav_send(lambda m: _send_local_velocity(m, 0.0, 0.0, 0.0, 0.0))
+            _mav_send(lambda m: _request_mode(m, 'GUIDED'))
+    except Exception as e:
+        _log(f"Could not leave Offboard: {e}")
+
+
+def px4_velocity_ned(vn, ve, vd, yaw_rate=0.0, hold_s=OFFBOARD_HOLD_S):
+    """Fly a PX4 vehicle at a local-NED velocity (m/s; yaw_rate rad/s, clockwise)
+    for hold_s seconds, through Offboard. A new call replaces the setpoint and
+    restarts the clock, so a control loop calling this every tick flies
+    continuously. True once the stream is running."""
+    global _offboard_sp, _offboard_until, _offboard_thread
+    if _pilot_refuses("VELOCITY"):
+        return False
+    with _offboard_lock:
+        _offboard_sp = (float(vn), float(ve), float(vd), float(yaw_rate))
+        _offboard_until = time.time() + float(hold_s)
+        if _offboard_thread is None:
+            _offboard_thread = threading.Thread(target=_offboard_loop, daemon=True,
+                                                name='px4-offboard')
+            _offboard_thread.start()
+    return True
+
+
+def px4_velocity_body(vx, vy, vz, yaw_rate=0.0, hold_s=OFFBOARD_HOLD_S):
+    """As px4_velocity_ned, in the body frame at the current heading: vx forward,
+    vy right, vz down (m/s). The heading is read once per call, as ArduPilot
+    turns a MAV_FRAME_BODY_NED target into the earth frame when it gets it."""
+    att = _fc_cached('ATTITUDE', max_age=1.0)
+    if att is None:
+        att = _mav_recv('ATTITUDE', timeout=1.0)
+    if att is None:
+        _log("VELOCITY FAILED: no heading from the flight controller to turn body into local frame")
+        return False
+    vn, ve = _px4.body_to_local_ned(vx, vy, float(att.yaw))
+    return px4_velocity_ned(vn, ve, vz, yaw_rate, hold_s)
 
 
 def set_yaw(angle_deg, relative=False):
@@ -2237,11 +2380,25 @@ def _save_last_flight(consumed_mah):
 def _request_mode(m, mode, name=None):
     """Every mode coybot asks for goes through here, so the pilot watch can
     tell coybot's mode changes from the transmitter's. Caller holds the lock."""
-    _pilot_watch.requested(name or mode, time.time())
+    now = time.time()
+    _pilot_watch.requested(name or mode, now)
+    # The name the heartbeat will show, which on PX4 is often another one (HOLD,
+    # BRAKE and LOITER all show as GUIDED): without it the watch reads coybot's
+    # own change as the pilot's.
+    shown = _px4.expected_mode(_autopilot, mode, _vehicle_family)
+    if shown != (name or mode):
+        _pilot_watch.requested(shown, now)
     if _is_px4():
-        if not _px4.send_set_mode(m, mode):
-            _log(f"PX4 has no equivalent of mode {mode!r}")
+        if not _px4.send_set_mode(m, mode, _vehicle_family):
+            _log(f"PX4 has no equivalent of mode {mode!r} on a {_vehicle_family}")
         return
+    if isinstance(mode, str) and _fc_heartbeat is not None:
+        # By number from the autopilot's own MAV_TYPE: pymavlink's by-name lookup
+        # has no table for the VTOL types 22-25 and reads the type from whichever
+        # heartbeat came last (an ADS-B receiver's, on the quadcopter).
+        number = _px4.ardupilot_mode_number(getattr(_fc_heartbeat, 'type', None), mode)
+        if number is not None:
+            mode = number
     m.set_mode(mode)
 
 
@@ -2394,8 +2551,45 @@ def _get_param(name, timeout=2.0):
         while time.time() - start < timeout:
             msg = m.recv_match(type='PARAM_VALUE', blocking=True, timeout=0.3)
             if msg and msg.param_id.rstrip('\x00') == name:
+                if _is_px4():
+                    return _px4.px4_param_decode(msg.param_value, msg.param_type)
                 return float(msg.param_value)
     return None
+
+
+def _get_param_msg(name, timeout=2.0):
+    """One FC parameter's PARAM_VALUE (value and type), or None."""
+    with _mavlink_lock:
+        m = _connect()
+        m.mav.param_request_read_send(m.target_system, m.target_component,
+                                      name.encode('utf-8'), -1)
+        start = time.time()
+        while time.time() - start < timeout:
+            msg = m.recv_match(type='PARAM_VALUE', blocking=True, timeout=0.3)
+            if msg and msg.param_id.rstrip('\x00') == name:
+                return msg
+    return None
+
+
+def _set_param_px4(name, value):
+    """Set a PX4 parameter with its own type (PX4 checks the type and stores ints
+    bytewise). True once PX4 reports the new value; False if it has no such
+    parameter or did not take the value."""
+    cur = _get_param_msg(name)
+    if cur is None:
+        _log(f"PX4 has no parameter {name}")
+        return False
+    ptype = int(cur.param_type)
+    wire = _px4.px4_param_encode(value, ptype)
+    _mav_send(lambda m: m.mav.param_set_send(
+        m.target_system, m.target_component, name.encode('utf-8'), wire, ptype))
+    start = time.time()
+    while time.time() - start < 2:
+        msg = _mav_recv('PARAM_VALUE', timeout=0.5)
+        if msg and msg.param_id.rstrip('\x00') == name:
+            got = _px4.px4_param_decode(msg.param_value, msg.param_type)
+            return abs(got - float(value)) <= max(1e-4, 1e-4 * abs(float(value)))
+    return False
 
 
 def _average_voltage(seconds=3.0):
@@ -2690,6 +2884,8 @@ def motor_test(motor_num=None, throttle_pct=15, duration_sec=2):
 
 def _set_param(name, value):
     """Set a single MAVLink parameter. Returns True if ACK received."""
+    if _is_px4():
+        return _set_param_px4(name, value)
     _mav_send(lambda m: m.mav.param_set_send(
         m.target_system, m.target_component,
         name.encode('utf-8'), float(value),
