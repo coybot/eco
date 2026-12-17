@@ -441,14 +441,24 @@ class HardwareBackend:
         hov = vc == "vtol" and self._vtol_hovering()
         host = getattr(self, "_avoid_host", None)
         if host is None:
-            return _avoid_mod.profile_for(vc, hov)
+            return self._vtol_reach(_avoid_mod.profile_for(vc, hov), hov)
         key = (vc, hov)
         cache = getattr(self, "_avoid_plans", None)
         if cache is None or cache[0] is not host:
             cache = self._avoid_plans = (host, {})
         if key not in cache[1]:
-            cache[1][key] = _avoid_mod.plan_for_host(host, vc, hov).profile
+            cache[1][key] = self._vtol_reach(_avoid_mod.plan_for_host(host, vc, hov).profile, hov)
         return cache[1][key]
+
+    def _vtol_reach(self, prof, hov):
+        """A hovering VTOL whose autopilot flies far points on the wing (ArduPlane,
+        beyond its loiter radius) gets targets no farther than vtol_sdk says."""
+        fn = getattr(self._plane, "hover_reach_m", None) if hov else None
+        reach = fn() if fn is not None else None
+        if not reach:
+            return prof
+        from dataclasses import replace
+        return replace(prof, reach_m=float(reach))
 
     def _offset_latlon(self, north_m: float, east_m: float):
         if self._is_fixedwing():

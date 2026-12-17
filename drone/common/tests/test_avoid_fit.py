@@ -367,3 +367,25 @@ def test_rover_that_cannot_reverse_stops_asking():
                          log=logs.append, clock=sim.clock, sleep=sim.sleep, reverse_fn=lambda v: False)
     assert nav.goto(0.0, 12.0, 0.0, tol_m=1.5, timeout_s=200)
     assert nav.reverse_fn is None and any("cannot be told to reverse" in s for s in logs)
+
+
+def test_hovering_vtol_on_ardupilot_gets_targets_within_reach():
+    """ArduPlane flies a GUIDED point beyond its loiter radius on the wing: the
+    city hover leg was sent 400 m ahead and crossed the city wingborne. With a
+    reach, every target sent stays that close and it still gets there."""
+    from dataclasses import replace
+    start, goal = (0, 0, 10), (80, 0, 10)
+    sim = Sim("copter", start, 5.0, [])
+    plan = avoid.plan_for_host(host("vtol", [LIDAR], cruise_speed_mps=20.0), "vtol", hovering=True)
+    prof = replace(plan.profile, reach_m=10.0)
+    far = []
+
+    def send(n, e, u, *hdg):
+        p = sim.pose()
+        far.append(math.hypot(e - p[0], n - p[1]))
+        return sim.send(n, e, u, *hdg)
+    nav = avoid.AvoidNav(BoxSensor([]), sim.pose, send, lambda: prof, brake_fn=sim.brake,
+                         max_alt_m=20.0, log=lambda s: None, clock=sim.clock, sleep=sim.sleep)
+    assert nav.goto(goal[1], goal[0], goal[2], tol_m=1.5, timeout_s=300)
+    assert far and max(far) <= 10.0 + 1e-6
+    assert len(far) > 4            # crept there target by target

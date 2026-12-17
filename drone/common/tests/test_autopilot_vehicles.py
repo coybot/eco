@@ -499,6 +499,12 @@ def test_ardupilot_vtol_hover_leg_survives_a_transition_blip(monkeypatch):
     assert vtol_sdk.is_hover_flight()
     assert vtol_sdk.goto(37.0, -122.0, 30.0)
     assert params['Q_GUIDED_MODE'] == 1.0                     # still flown as a hover
+    # Gone wingborne to reach a far point: still a hover leg, so Q_GUIDED_MODE
+    # stays on and ArduPlane hovers once there (off, it circled the point for good).
+    state[0] = 'fw'
+    assert vtol_sdk.goto(37.0, -122.0, 30.0)
+    assert params['Q_GUIDED_MODE'] == 1.0
+    state[0] = 'to_fw'
     # Asked to fly wingborne, the same transition is wingborne.
     monkeypatch.setattr(vtol_sdk, '_INTENT', 'fw')
     assert not vtol_sdk.is_hover_flight()
@@ -577,3 +583,14 @@ def test_arduplane_turn_gives_up_when_it_cannot(monkeypatch):
     fake2 = _FakeQuadPlane()
     vtol = _patch_quadplane(monkeypatch, fake2, {**ARDUPLANE_RC, 'STICK_MIXING': 0})
     assert vtol.turn_to(90.0) is False and fake2.overrides == []
+
+
+def test_ardupilot_vtol_hover_reach_is_half_the_loiter_radius(monkeypatch):
+    import vtol_sdk
+    monkeypatch.setattr(vtol_sdk, '_HOVER_REACH', None)
+    monkeypatch.setattr(vtol_sdk, '_is_px4', lambda: False)
+    monkeypatch.setattr(vtol_sdk, '_get_param', lambda n, timeout=2.0: {'WP_LOITER_RAD': -80.0}.get(n))
+    assert vtol_sdk.hover_reach_m() == 40.0
+    monkeypatch.setattr(vtol_sdk, '_HOVER_REACH', None)
+    monkeypatch.setattr(vtol_sdk, '_is_px4', lambda: True)
+    assert vtol_sdk.hover_reach_m() is None

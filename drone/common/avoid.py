@@ -60,6 +60,8 @@ class AvoidProfile:
     band_m: float           # obstacles within +-band of the flying height block the way
     turn_radius_m: float = 0.0  # fixed-wing: smallest turn it flies (0 = turns on the spot)
     turn_speed_mps: float = 0.0  # the speed turn_radius_m holds at (0: unknown, no scaling)
+    reach_m: float = 0.0    # farthest target sent from where it is (0 = any). An ArduPlane
+                            # VTOL flies a farther GUIDED point on the wing, not as a hover
     az_deg: Tuple[float, ...] = tuple(range(0, 360, 10))
     el_deg: Tuple[float, ...] = (-30.0, -10.0, 0.0, 10.0, 30.0, 60.0)
 
@@ -675,6 +677,12 @@ class AvoidNav:
         changed): PX4 starts a fresh speed profile on every new target, and a
         new one every tick held a copter to a third of its speed."""
         u = min(float(u), self.max_alt)
+        if prof is not None and prof.reach_m > 0 and self._pose is not None:
+            de, dn = float(e) - float(self._pose[0]), float(n) - float(self._pose[1])
+            d = math.hypot(de, dn)
+            if d > prof.reach_m:
+                k = prof.reach_m / d
+                e, n = float(self._pose[0]) + de * k, float(self._pose[1]) + dn * k
         cmd = (float(n), float(e), u, why)
         if self._cmd is not None and self._cmd[3] == why:
             step = 0.5 if prof is None else max(0.5, 0.15 * prof.lookahead_m)

@@ -306,13 +306,35 @@ def goto(lat, lon, alt, max_alt=MAX_ALTITUDE, hover=None, yaw_deg=None):
         return True
     # ArduPlane flies a GUIDED point as a fixed-wing unless Q_GUIDED_MODE is on,
     # and as a fly-there-then-hover approach when it is.
-    if not _set_q_guided(hovering):
+    # Q_GUIDED_MODE follows the flight asked for, not the one measured: a hover
+    # leg's point beyond the loiter radius is flown on the wing then hovered over,
+    # and switching it off then (wingborne, measured) left the aircraft circling
+    # the point for good.
+    hover_leg = (_INTENT == 'mc') if _INTENT is not None else hovering
+    if not _set_q_guided(hover_leg):
         _log("WARNING: Q_GUIDED_MODE not set: ArduPlane may fly this point "
-             + ("wingborne" if hovering else "as a VTOL approach"))
+             + ("wingborne" if hover_leg else "as a VTOL approach"))
     if get_flight_mode() != 'GUIDED' and not _plane._set_mode('GUIDED'):
         return False
     _sdk._send_position_target(lat, lon, alt, yaw_deg if hovering else None)
     return True
+
+
+_HOVER_REACH = None
+
+
+def hover_reach_m():
+    """How far off a GUIDED point may be and still be flown as a hover; None for
+    no limit (PX4). ArduPlane flies a point beyond its loiter radius (WP_LOITER_RAD)
+    on the wing, Q_GUIDED_MODE or not, and hovers only once there: a hover leg
+    sent 400 m ahead crossed the city wingborne. Half the radius, read once."""
+    global _HOVER_REACH
+    if _is_px4():
+        return None
+    if _HOVER_REACH is None:
+        r = _get_param('WP_LOITER_RAD')
+        _HOVER_REACH = max(10.0, 0.5 * abs(float(r))) if r else 30.0
+    return _HOVER_REACH
 
 
 _RUDDER = None     # ArduPlane: (channel, trim, min, max, deadzone, reversed), or a reason it cannot
