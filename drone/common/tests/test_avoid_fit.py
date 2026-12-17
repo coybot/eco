@@ -450,3 +450,26 @@ def test_a_slow_stopping_vtol_stays_stopped_after_a_brake():
     assert nav.stats.brakes >= 1
     assert sim.sends_while_moving_after_brake == 0
     assert not sim.hit
+
+
+def test_a_vehicle_parked_short_of_the_goal_is_sent_the_goal():
+    """The city hover leg stopped on a short carrot 2.3 m from the goal and stayed
+    there 13 min: the goal itself differed from that carrot by less than the step
+    under which a target is not re-sent. Near the vehicle the step is finer."""
+    sent = []
+    prof = avoid.profile_for("vtol", True)
+    nav = avoid.AvoidNav(BoxSensor([]), lambda: (0.0, 0.0, 30.0, 0.0),
+                         lambda n, e, u, *h: sent.append((n, e)) or True, lambda: prof,
+                         max_alt_m=60.0, log=lambda s: None)
+    nav._pose = (1.0, -2.1, 30.0, 0.0)              # parked on the last carrot (east, north)
+    nav._speed = 0.0
+    nav._cmd = (-2.1, 1.0, 30.0, "direct")
+    nav._send(0.0, 0.0, 30.0, "direct", prof)       # the goal, 2.3 m away
+    assert sent == [(0.0, 0.0)]
+    # Far from the vehicle a small change is still not re-sent (PX4 restarts its
+    # speed profile on each new target).
+    sent.clear()
+    nav._pose = (0.0, -100.0, 30.0, 0.0)
+    nav._cmd = (0.0, 1.0, 30.0, "direct")
+    nav._send(0.0, 0.0, 30.0, "direct", prof)
+    assert sent == []

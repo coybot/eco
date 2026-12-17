@@ -687,6 +687,12 @@ class AvoidNav:
         cmd = (float(n), float(e), u, why)
         if self._cmd is not None and self._cmd[3] == why:
             step = 0.5 if prof is None else max(0.5, 0.15 * prof.lookahead_m)
+            if self._pose is not None and self._speed < 0.3:
+                # Finer for a stopped vehicle near its target: a VTOL parked on a short
+                # carrot 2.3 m from the goal never got the goal (a 2.3 m change, under
+                # the 2.4 m step), and sat there 13 min.
+                near = math.hypot(float(e) - float(self._pose[0]), float(n) - float(self._pose[1]))
+                step = min(step, max(0.5, 0.5 * near))
             if math.dist(cmd[:3], self._cmd[:3]) < step:
                 return
         if self.face_travel and self._pose is not None:
