@@ -98,6 +98,29 @@ def is_hovering():
     return vtol_state() == 'mc'
 
 
+_INTENT = None     # 'mc' / 'fw': the flight coybot last asked for (takeoff, transition)
+
+
+def _set_intent(state):
+    global _INTENT
+    _INTENT = state
+
+
+def is_hover_flight():
+    """True when the aircraft is flying as a multicopter: hovering, or in a
+    transition coybot did not ask for. Each new GUIDED point makes ArduPlane report
+    a transition to wingborne for a moment, until its VTOL loiter takes over again;
+    read raw, that blip turned a hover leg into wingborne flight for good (goto
+    switched Q_GUIDED_MODE off, and the aircraft circled the city for 42 min).
+    A transition is read as the flight coybot last asked for."""
+    state = vtol_state()
+    if state in ('mc', 'fw'):
+        return state == 'mc'
+    if _INTENT is not None:
+        return _INTENT == 'mc'
+    return state == 'to_mc'
+
+
 def is_wingborne():
     return vtol_state() == 'fw'
 
@@ -176,6 +199,7 @@ def takeoff(altitude_m, timeout_s=60):
         # PX4 moves its home altitude in flight: judge the climb in AMSL.
         up = (msg.alt / 1000.0 - home_amsl) if home_amsl is not None else msg.relative_alt / 1000.0
         if up >= altitude_m * 0.95 - 0.3:
+            _set_intent('mc')
             _log(f"Hovering at {up:.1f} m")
             return True
         if not is_armed():
@@ -206,6 +230,7 @@ def transition(to_fixed_wing, timeout_s=40):
     want = 'fw' if to_fixed_wing else 'mc'
     state = vtol_state()
     if state == want:
+        _set_intent(want)
         return True
     if to_fixed_wing:
         alt = _altitude()
@@ -213,6 +238,7 @@ def transition(to_fixed_wing, timeout_s=40):
             _log(f"TRANSITION REFUSED: {alt if alt is not None else '?'} m is below the "
                  f"{TRANSITION_MIN_ALT_M:g} m a forward transition needs")
             return False
+    _set_intent(want)
     if _is_px4():
         ack_ok, result = _mav_command(
             lambda m: _px4.send_vtol_transition(m, to_fixed_wing), _px4.MAV_CMD_DO_VTOL_TRANSITION)
@@ -273,7 +299,7 @@ def goto(lat, lon, alt, max_alt=MAX_ALTITUDE, hover=None, yaw_deg=None):
     alt = _clamp(alt, MIN_ALTITUDE, max_alt, "altitude")
     if hover is not None and not transition(not hover):
         return False
-    hovering = is_hovering()
+    hovering = is_hover_flight()
     if _is_px4():
         # DO_REPOSITION: hovers at the point, or circles it when wingborne.
         _sdk._send_position_target(lat, lon, alt, yaw_deg if hovering else None)
@@ -376,7 +402,7 @@ def orbit(lat, lon, radius_m=DEFAULT_LOITER_RADIUS, alt_m=None, clockwise=True):
 
 def hold():
     """Stop and stay: hover in place if hovering, circle here if wingborne."""
-    if is_hovering():
+    if is_hover_flight():
         if _is_px4():
             pos = _sdk._fresh_position(timeout=2.0)
             if pos is None:
@@ -391,6 +417,7 @@ def hold():
 def rtl(wait_for_loiter_s=10):
     """Return to launch and circle over home wingborne (as plane_sdk.rtl: coming
     back and landing are separate; land() lands vertically)."""
+    _set_intent(None)          # the autopilot decides how it flies home
     return _plane.rtl(wait_for_loiter_s=wait_for_loiter_s)
 
 
@@ -413,7 +440,7 @@ def land(approach_lat=None, approach_lon=None, heading_deg=None, alt_m=0.0,
     else:
         if point:
             _fly_over(approach_lat, approach_lon,
-                      lambda: 5.0 if is_hovering() else DEFAULT_LOITER_RADIUS * 1.5, 300, 15.0)
+                      lambda: 5.0 if is_hover_flight() else DEFAULT_LOITER_RADIUS * 1.5, 300, 15.0)
         if vtol_state() not in (None, 'mc') and not transition(False):
             _log("ERROR: could not return to hover for a vertical landing")
             return False
@@ -456,6 +483,7 @@ def _fly_over(lat, lon, radius_fn, timeout_s, skip_within_m):
 def _ardupilot_vtol_approach(lat, lon, timeout_s=300):
     """ArduPlane: GUIDED to the point with Q_GUIDED_MODE=1, and wait until it
     hovers within 5 m of it. A timeout lands where it is (warned), as PX4's does."""
+    _set_intent('mc')
     if not _set_q_guided(True):
         _log("WARNING: Q_GUIDED_MODE not set: ArduPlane may circle the point instead")
     if get_flight_mode() != 'GUIDED' and not _plane._set_mode('GUIDED'):

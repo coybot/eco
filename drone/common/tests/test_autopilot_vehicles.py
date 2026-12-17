@@ -468,14 +468,50 @@ def test_ardupilot_vtol_goto_flies_wingborne_points_wingborne(monkeypatch):
     monkeypatch.setattr(vtol_sdk, '_is_px4', lambda: False)
     monkeypatch.setattr(vtol_sdk, 'get_flight_mode', lambda: 'GUIDED')
     monkeypatch.setattr(vtol_sdk._sdk, '_send_position_target', lambda *a, **k: None)
-    hovering = [True]
-    monkeypatch.setattr(vtol_sdk, 'is_hovering', lambda: hovering[0])
+    monkeypatch.setattr(vtol_sdk, '_INTENT', None)
+    state = ['mc']
+    monkeypatch.setattr(vtol_sdk, 'vtol_state', lambda timeout=2.0: state[0])
     assert vtol_sdk.goto(37.0, -122.0, 30.0)
     assert params['Q_GUIDED_MODE'] == 1.0
     assert vtol_sdk.goto(37.0, -122.0, 30.0) and len(sets) == 1     # no needless re-set
-    hovering[0] = False
+    state[0] = 'fw'
     assert vtol_sdk.goto(37.0, -122.0, 50.0)
     assert params['Q_GUIDED_MODE'] == 0.0 and len(sets) == 2
+
+
+def test_ardupilot_vtol_hover_leg_survives_a_transition_blip(monkeypatch):
+    """Each new GUIDED point makes ArduPlane report a transition for a moment. The
+    city run's hover leg read that blip as wingborne, switched Q_GUIDED_MODE off,
+    and the aircraft went wingborne for good (67 km of circling). A transition
+    coybot did not ask for is now read as the flight it did ask for."""
+    import vtol_sdk
+    params = {'Q_GUIDED_MODE': 1.0}
+    monkeypatch.setattr(vtol_sdk, '_Q_GUIDED', None)
+    monkeypatch.setattr(vtol_sdk, '_get_param', lambda n, timeout=2.0: params.get(n))
+    monkeypatch.setattr(vtol_sdk, '_set_param', lambda n, v: params.__setitem__(n, float(v)) or True)
+    monkeypatch.setattr(vtol_sdk, '_is_px4', lambda: False)
+    monkeypatch.setattr(vtol_sdk, 'get_flight_mode', lambda: 'GUIDED')
+    sent = []
+    monkeypatch.setattr(vtol_sdk._sdk, '_send_position_target', lambda *a, **k: sent.append(a))
+    state = ['to_fw']
+    monkeypatch.setattr(vtol_sdk, 'vtol_state', lambda timeout=2.0: state[0])
+    monkeypatch.setattr(vtol_sdk, '_INTENT', 'mc')          # took off, hovering
+    assert vtol_sdk.is_hover_flight()
+    assert vtol_sdk.goto(37.0, -122.0, 30.0)
+    assert params['Q_GUIDED_MODE'] == 1.0                     # still flown as a hover
+    # Asked to fly wingborne, the same transition is wingborne.
+    monkeypatch.setattr(vtol_sdk, '_INTENT', 'fw')
+    assert not vtol_sdk.is_hover_flight()
+    assert vtol_sdk.goto(37.0, -122.0, 50.0)
+    assert params['Q_GUIDED_MODE'] == 0.0
+    # A settled state wins over the intent; no intent falls back to the direction.
+    state[0] = 'mc'
+    assert vtol_sdk.is_hover_flight()
+    monkeypatch.setattr(vtol_sdk, '_INTENT', None)
+    state[0] = 'to_mc'
+    assert vtol_sdk.is_hover_flight()
+    state[0] = 'to_fw'
+    assert not vtol_sdk.is_hover_flight()
 
 
 class _FakeQuadPlane:

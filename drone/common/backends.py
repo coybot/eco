@@ -421,12 +421,15 @@ class HardwareBackend:
         return "quadcopter"
 
     def _vtol_hovering(self) -> bool:
-        """vtol_sdk.is_hovering(), asked at most every 2 s (it is a MAVLink read)."""
+        """vtol_sdk.is_hover_flight(), asked at most every 2 s (it is a MAVLink read).
+        Not the raw state: ArduPlane reports a moment of transition at each new
+        GUIDED point, which would flip the avoider into wingborne behaviour."""
         t, hov = self._hover_cache
         now = time.monotonic()
         if now - t > 2.0:
             try:
-                hov = bool(self._plane.is_hovering())
+                fn = getattr(self._plane, "is_hover_flight", None) or self._plane.is_hovering
+                hov = bool(fn())
             except Exception:
                 pass
             self._hover_cache = (now, hov)
