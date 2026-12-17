@@ -500,6 +500,8 @@ def _patch_quadplane(monkeypatch, fake, params):
     import vtol_sdk
     from types import SimpleNamespace
     monkeypatch.setattr(vtol_sdk, '_RUDDER', None)
+    monkeypatch.setattr(vtol_sdk, '_Q_GUIDED', None)
+    monkeypatch.setattr(vtol_sdk, '_set_param', lambda n, v: params.__setitem__(n, float(v)) or True)
     monkeypatch.setattr(vtol_sdk, '_is_px4', lambda: False)
     monkeypatch.setattr(vtol_sdk, '_get_param', lambda n, timeout=2.0: params.get(n))
     monkeypatch.setattr(vtol_sdk, 'get_attitude', lambda: (0.1, 0.1, fake.yaw))
@@ -510,7 +512,7 @@ def _patch_quadplane(monkeypatch, fake, params):
     return vtol_sdk
 
 
-ARDUPLANE_RC = {'STICK_MIXING': 1, 'RC_OPTIONS': 0, 'RCMAP_YAW': 4, 'RC4_TRIM': 1500,
+ARDUPLANE_RC = {'Q_GUIDED_MODE': 0, 'STICK_MIXING': 1, 'RC_OPTIONS': 0, 'RCMAP_YAW': 4, 'RC4_TRIM': 1500,
                 'RC4_MIN': 1100, 'RC4_MAX': 1900, 'RC4_DZ': 20, 'RC4_REVERSED': 0}
 
 
@@ -523,6 +525,7 @@ def test_arduplane_hovering_turns_by_the_rudder_stick(monkeypatch):
     assert abs((fake.yaw - 260.0 + 180) % 360 - 180) <= 5.0
     assert fake.overrides[0][0] == 4 and fake.overrides[0][1] < 1500     # left rudder
     assert fake.overrides[-1] == (4, None)                               # handed back
+    assert vtol._Q_GUIDED == 1     # held as a hover, not a GUIDED point flown wingborne
 
 
 def test_arduplane_reversed_rudder_still_turns_the_right_way(monkeypatch):

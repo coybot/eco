@@ -329,7 +329,12 @@ def turn_to(heading_deg, tol_deg=5.0, timeout_s=12.0):
         _log(f"turn_to: cannot turn the aircraft on the spot ({why})")
         return False
     ch, trim, lo, hi, dz, rev = rud
-    _sdk._send_position_target(pos[0], pos[1], max(pos[2], MIN_ALTITUDE))   # hold here
+    # Hold here as a hover. With Q_GUIDED_MODE still off (no hover move yet) a
+    # GUIDED point starts a transition to wingborne flight, and mid-transition
+    # the rudder does not turn it on the spot (the first city leg failed so).
+    if not _set_q_guided(True):
+        _log("turn_to: Q_GUIDED_MODE not set: holding here may start a transition")
+    _sdk._send_position_target(pos[0], pos[1], max(pos[2], MIN_ALTITUDE))
     t0 = time.time()
     first = None
     ok = False
