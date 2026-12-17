@@ -389,3 +389,64 @@ def test_hovering_vtol_on_ardupilot_gets_targets_within_reach():
     assert nav.goto(goal[1], goal[0], goal[2], tol_m=1.5, timeout_s=300)
     assert far and max(far) <= 10.0 + 1e-6
     assert len(far) > 4            # crept there target by target
+
+
+class CoastSim(Sim):
+    """Accelerates and stops at 2 m/s^2 (an ArduPlane VTOL in QLOITER), not at once."""
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.v = np.zeros(3)
+        self.sends_while_moving_after_brake = 0
+        self._braked = False
+
+    def send(self, n, e, u, *hdg):
+        if self._braked and np.linalg.norm(self.v[:2]) > 0.5:
+            self.sends_while_moving_after_brake += 1
+        self._braked = False
+        return super().send(n, e, u)
+
+    def brake(self):
+        self.cmd = None
+        self._braked = True
+
+    def _move(self, dt):
+        want = np.zeros(3)
+        if self.cmd is not None:
+            d = self.cmd - self.p
+            dist = float(np.linalg.norm(d))
+            if dist > 0.5:
+                want = d / dist * min(self.speed, math.sqrt(2 * 2.0 * dist))
+        dv = want - self.v
+        n = float(np.linalg.norm(dv))
+        if n > 2.0 * dt:
+            dv *= 2.0 * dt / n
+        self.v = self.v + dv
+        self.p = self.p + self.v * dt
+        for b in self.boxes:
+            if b.inside(self.p):
+                self.hit = True
+        self.track.append(self.p.copy())
+
+    def pose(self):
+        return (self.p[0], self.p[1], self.p[2], 0.0)
+
+
+class ShortSensor(BoxSensor):
+    def scan(self, pose, az_deg, el_deg, max_range):
+        return super().scan(pose, az_deg, el_deg, min(max_range, 16.0))
+
+
+def test_a_slow_stopping_vtol_stays_stopped_after_a_brake():
+    """The city hover leg braked at 6.4 m/s for a building first seen 16 m off,
+    then was sent on the next tick (the speed estimate restarts after a brake)
+    while still doing 5.8 m/s, and hit it. It now waits until it has stopped."""
+    wall = [Box(30, -40, 34, 40, 60)]
+    start, goal = (0, 0, 10), (60, 0, 10)
+    sim = CoastSim("copter", start, 6.5, wall)
+    prof = avoid.profile_for("vtol", True)
+    nav = avoid.AvoidNav(ShortSensor(wall), sim.pose, sim.send, lambda: prof, brake_fn=sim.brake,
+                         max_alt_m=20.0, log=lambda s: None, clock=sim.clock, sleep=sim.sleep)
+    nav.goto(goal[1], goal[0], goal[2], tol_m=1.5, timeout_s=120)
+    assert nav.stats.brakes >= 1
+    assert sim.sends_while_moving_after_brake == 0
+    assert not sim.hit

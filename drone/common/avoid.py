@@ -604,6 +604,7 @@ class AvoidNav:
         self.reverse_fn = reverse_fn
         self._rev_from = None          # where the current reverse started
         self._rev_next = -math.inf     # no new reverse before this (one per 6 s)
+        self._braking = None           # (time, speed) of the last brake, until it has stopped
         self.profile_fn = profile_fn
         self.max_alt = float(max_alt_m)
         self.log = log
@@ -820,6 +821,15 @@ class AvoidNav:
         # 4. brake: something in the vehicle's path, inside its stopping distance.
         # The path is a corridor of half the clearance either side of the
         # velocity: walls beside a street are not in it.
+        if self._braking is not None:
+            # Stay stopped until it has: the speed estimate restarts after a brake,
+            # and with none yet the next tick sent it on. An ArduPlane VTOL in
+            # QLOITER still did 5.8 m/s there and ran into the building.
+            t0, sp0 = self._braking
+            moving = v is None or float(np.linalg.norm(v[:2])) > 0.5
+            if moving and self.clock() - t0 < sp0 / max(prof.decel_mss, 0.5) + 2.0:
+                return "brake"
+            self._braking = None
         if prof.can_stop and v is not None and self.brake_fn is not None:
             sp = float(np.linalg.norm(v[:2]))
             if sp > 0.3 and len(obs_xy):
@@ -836,6 +846,7 @@ class AvoidNav:
                     self.brake_fn()
                     self._cmd = None
                     self._hist = []          # the speed before the stop no longer applies
+                    self._braking = (self.clock(), sp)
                     return "brake"
 
         # 2. straight line clear at this height
